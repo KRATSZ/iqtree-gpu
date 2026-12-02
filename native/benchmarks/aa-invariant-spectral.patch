@@ -1,0 +1,39 @@
+--- a/tree/phylokernelnew.h
++++ b/tree/phylokernelnew.h
+@@ -2416,7 +2416,9 @@
+     }
+ 
+ #ifdef IQTREE_CUDA_THETA
+-    if (!SITE_MODEL && !SAFE_NUMERIC && nstates == 4 && ncat_mix == ncat && ncat <= 32
++    const bool cuda_spectral_states = nstates == 4 || (nstates == 20 && !Params::getInstance().partition_file);
++    if (!SITE_MODEL && !SAFE_NUMERIC && cuda_spectral_states
++        && ncat_mix == ncat && block <= 128
+         && !isMixlen() && model->getNMixtures() == 1 && !model->isSiteSpecificModel()
+         && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
+         && num_threads == 1 && num_packets == 1 && theta_all && G_matrix
+@@ -2463,8 +2465,8 @@
+ #endif
+ 
+ #ifdef IQTREE_CUDA_THETA
+-    const bool use_cuda_packets = !SITE_MODEL && !SAFE_NUMERIC && nstates == 4 && ncat_mix == ncat
+-        && ncat <= 32 && !isMixlen() && model->getNMixtures() == 1 && !model->isSiteSpecificModel()
++    const bool use_cuda_packets = !SITE_MODEL && !SAFE_NUMERIC && cuda_spectral_states
++        && ncat_mix == ncat && block <= 128 && !isMixlen() && model->getNMixtures() == 1 && !model->isSiteSpecificModel()
+         && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
+         && num_packets > 1 && theta_all && G_matrix && gradient_vector && hessian_diagonal
+         // Preserve IQ-TREE's SIMD packet reductions during candidate fitting.
+--- a/native/iqtree/gpu_bridge.cpp
++++ b/native/iqtree/gpu_bridge.cpp
+@@ -476,6 +476,12 @@
+             return true;
+         }
+     }
++    if (prefer_spectral_derivatives && tree && tree->aln && tree->aln->num_states == 20
++        && iqtreeCudaThetaScoreSelected()) {
++        auto *rate = tree->getRate();
++        if (rate && rate->getPInvar() > 0.0 && rate->getNRate() <= 6)
++            return true;
++    }
+     static const bool enabled = [] {
+         const char *value = std::getenv("IQTREE_CUDA_LINKED_THETA");
+         return !value || std::strcmp(value, "1") == 0;

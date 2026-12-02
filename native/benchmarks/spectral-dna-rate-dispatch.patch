@@ -1,0 +1,46 @@
+--- a/native/iqtree/gpu_bridge.cpp
++++ b/native/iqtree/gpu_bridge.cpp
+@@ -332,13 +332,19 @@
+     return enabled && !Params::getInstance().partition_file && iqtreeCudaSelected();
+ }
+ 
+-bool iqtreeCudaThetaSelected() {
++bool iqtreeCudaThetaSelected(PhyloTree *tree) {
+     static const bool prefer_spectral_derivatives = [] {
+         const char *value = std::getenv("IQTREE_CUDA_THETA_SCORE");
+         return value && std::strcmp(value, "1") == 0;
+     }();
+-    if (prefer_spectral_derivatives && iqtreeCudaThetaScoreSelected()) {
+-        return true;
++    if (tree && tree->aln && tree->aln->num_states == 4 && iqtreeCudaThetaScoreSelected()) {
++        // Keep ModelFinder and high-category DNA fits on the SIMD-compatible Newton path.
++        // IQ-TREE sets dating_mf when model selection actually runs.
++        const bool model_selection = Params::getInstance().dating_mf;
++        auto *rate = tree->getRate();
++        if (prefer_spectral_derivatives || model_selection || (rate && rate->getNRate() >= 8)) {
++            return true;
++        }
+     }
+     static const bool enabled = [] {
+         const char *value = std::getenv("IQTREE_CUDA_LINKED_THETA");
+@@ -369,8 +375,7 @@
+ }
+ 
+ bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result) {
+-    if (iqtreeCudaThetaSelected() && (Params::getInstance().partition_file
+-        || (tree.aln && tree.aln->num_states == 4))) {
++    if (iqtreeCudaThetaSelected(&tree)) {
+         return false;
+     }
+     if (!iqtreeCudaSelected() || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
+--- a/native/iqtree/gpu_bridge.h
++++ b/native/iqtree/gpu_bridge.h
+@@ -10,7 +10,7 @@
+ void iqtreeCudaInvalidate();
+ bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result);
+ 
+-bool iqtreeCudaThetaSelected();
++bool iqtreeCudaThetaSelected(PhyloTree *tree = nullptr);
+ void iqtreeCudaRecordTheta();
+ bool iqtreeCudaThetaScoreSelected();
+ bool iqtreeCudaVerifyThetaScore();

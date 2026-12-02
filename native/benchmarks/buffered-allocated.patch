@@ -1,0 +1,47 @@
+--- a/native/apply_iqtree.py
++++ b/native/apply_iqtree.py
+@@ -120,11 +120,8 @@
+         return (this->*computeLikelihoodBranchPointer)(current_it, (PhyloNode*)current_it_back->node, true);
+     }""", """    if (iqtreeCudaSelected() && !theta_computed) {
+         static const bool try_buffered_scores = std::getenv("IQTREE_CUDA_BUFFERED_SCORE") != nullptr;
+-        auto cpu_side_is_unscaled = [this](PhyloNeighbor *side) {
+-            return side->lh_scale_factor == 0.0 && (side->node->isLeaf()
+-                || (side->partial_lh && (side->partial_lh_computed & 1) && side->scale_num
+-                    && std::none_of(side->scale_num, side->scale_num + aln->getNPattern(),
+-                                    [](UBYTE scale) { return scale != 0; })));
++        auto cpu_storage_available = [](PhyloNeighbor *side) {
++            return side->lh_scale_factor == 0.0 && (side->node->isLeaf() || side->partial_lh);
+         };
+         struct GateCounts {
+             unsigned long calls = 0, settings = 0, pattern_buffer = 0, ordinary_scaling = 0;
+@@ -145,8 +142,8 @@
+                     ++gates.pattern_buffer;
+                     if (!safe_numeric) {
+                         ++gates.ordinary_scaling;
+-                        const bool left = cpu_side_is_unscaled(current_it);
+-                        const bool right = cpu_side_is_unscaled(current_it_back);
++                        const bool left = cpu_storage_available(current_it);
++                        const bool right = cpu_storage_available(current_it_back);
+                         gates.left_ready += left;
+                         gates.right_ready += right;
+                         if (left && right) {
+@@ -155,6 +152,19 @@
+                             if (tryIqtreeCudaBranch(*this, current_it, (PhyloNode*)current_it_back->node,
+                                                    gpu, _pattern_lh) && std::isfinite(gpu.log_likelihood)) {
+                                 ++gates.accepted;
++                                if (std::getenv("IQTREE_CUDA_VERIFY_SCORE_FROM_BUFFER")) {
++                                    const auto patterns = aln->getNPattern();
++                                    const std::vector<double> cuda_patterns(_pattern_lh, _pattern_lh + patterns);
++                                    const double cpu_score = (this->*computeLikelihoodBranchPointer)(
++                                        current_it, (PhyloNode*)current_it_back->node, true);
++                                    double error = 0.0;
++                                    for (size_t p = 0; p < patterns; ++p) {
++                                        error = std::max(error, std::abs(cuda_patterns[p] - _pattern_lh[p]));
++                                    }
++                                    std::fprintf(stderr, "BUFFERED_VALUE,%.17g,%.17g\\n",
++                                                 std::abs(cpu_score - gpu.log_likelihood), error);
++                                    return cpu_score;
++                                }
+                                 return gpu.log_likelihood;
+                             }
+                         }

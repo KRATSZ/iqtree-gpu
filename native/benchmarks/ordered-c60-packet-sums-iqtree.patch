@@ -1,0 +1,30 @@
+--- a/tree/phylokernelnew.h
++++ b/tree/phylokernelnew.h
+@@ -2508,10 +2508,24 @@
+         const char *value = std::getenv("IQTREE_DNA_ORDERED_DERIVATIVE_SUM");
+         return value && value[0] == '1' && value[1] == '\0';
+     }();
+-    const bool ordered_derivatives = ordered_sum_enabled && nstates == 4 && aln->seq_type == SEQ_DNA
+-        && !SITE_MODEL && ASC_type == ASC_NONE && !isMixlen()
+-        && model->getNMixtures() == 1 && !model->isSiteSpecificModel()
++    static const bool ordered_c60_sum_enabled = [] {
++        const char *value = std::getenv("IQTREE_C60_ORDERED_DERIVATIVE_SUM");
++        return value && value[0] == '1' && value[1] == '\0';
++    }();
++    const bool ordered_dna = ordered_sum_enabled && nstates == 4 && aln->seq_type == SEQ_DNA
++        && model->getNMixtures() == 1;
++    const bool ordered_c60 = ordered_c60_sum_enabled && nstates == 20 && aln->seq_type == SEQ_PROTEIN
++        && model->getNMixtures() == 60;
++    const bool ordered_derivatives = (ordered_dna || ordered_c60)
++        && !SITE_MODEL && ASC_type == ASC_NONE && !isMixlen() && !model->isSiteSpecificModel()
+         && !Params::getInstance().partition_file && num_threads > 1 && num_packets > 1;
++    if (ordered_derivatives && ordered_c60) {
++        static const bool reported = [packets = num_packets] {
++            std::fprintf(stderr, "IQTREE_C60_ORDERED_DERIVATIVE_SUM packets=%d\n", packets);
++            return true;
++        }();
++        (void)reported;
++    }
+     // Keep the original per-packet SIMD arithmetic and merge by packet index.
+     std::vector<std::pair<double, double>> packet_derivatives(ordered_derivatives ? num_packets : 0);
+ 

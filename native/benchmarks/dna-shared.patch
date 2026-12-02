@@ -1,0 +1,223 @@
+--- a/native/cuda_likelihood.cu
++++ b/native/cuda_likelihood.cu
+@@ -6,6 +6,7 @@
+ 
+ #include <cmath>
+ #include <cstdlib>
++#include <cstring>
+ #include <memory>
+ #include <limits>
+ #include <stdexcept>
+@@ -114,9 +115,11 @@
+     return in.matrices + (std::size_t(matrix_index) * in.categories + category) * states * states;
+ }
+ 
+-template<int states>
++template<int states, bool shared_partials = false>
+ __device__ double *partial(const DeviceInput &in, int slot, int state, int pattern) {
+-    return in.partials + (std::size_t(slot) * states + state) * in.patterns + pattern;
++    const int stride = shared_partials ? block_size : in.patterns;
++    const int lane = shared_partials ? int(threadIdx.x) : pattern;
++    return in.partials + (std::size_t(slot) * states + state) * stride + lane;
+ }
+ 
+ template<int states>
+@@ -126,7 +129,7 @@
+     return static_cast<const Mask *>(in.tips)[std::size_t(-1 - child) * in.patterns + pattern];
+ }
+ 
+-template<int states>
++template<int states, bool shared_partials = false>
+ __device__ double transform(const DeviceInput &in, int child, const double *row, int pattern) {
+     if (child < 0) {
+         auto mask = tip_mask<states>(in, child, pattern);
+@@ -141,12 +144,12 @@
+     double value = 0.0;
+     #pragma unroll
+     for (int state = 0; state < states; ++state) {
+-        value = fma(row[state], *partial<states>(in, child, state, pattern), value);
++        value = fma(row[state], *partial<states, shared_partials>(in, child, state, pattern), value);
+     }
+     return value;
+ }
+ 
+-template<int states>
++template<int states, bool shared_partials>
+ struct LoadedChild {
+     std::uint64_t mask;
+     bool is_tip;
+@@ -159,7 +162,7 @@
+         if (child >= 0) {
+             #pragma unroll
+             for (int state = 0; state < states; ++state) {
+-                values[state] = *partial<states>(in, child, state, pattern);
++                values[state] = *partial<states, shared_partials>(in, child, state, pattern);
+             }
+         }
+     }
+@@ -215,44 +218,44 @@
+     }
+ };
+ 
+-template<int states>
++template<int states, bool shared_partials>
+ __device__ double prune(const DeviceInput &in, const IqGpuOperation &op, int category, int pattern) {
+     const double *left = matrix<states>(in, op.left_matrix, category);
+     const double *right = matrix<states>(in, op.right_matrix, category);
+     double maximum = 0.0;
+     if (states == 4) {
+-        const LoadedChild<states> left_data(in, op.left, pattern);
+-        const LoadedChild<states> right_data(in, op.right, pattern);
++        const LoadedChild<states, shared_partials> left_data(in, op.left, pattern);
++        const LoadedChild<states, shared_partials> right_data(in, op.right, pattern);
+         double left_values[states], right_values[states];
+         left_data.transform_rows(left, left_values);
+         right_data.transform_rows(right, right_values);
+         #pragma unroll
+         for (int state = 0; state < states; ++state) {
+             const double value = left_values[state] * right_values[state];
+-            *partial<states>(in, op.destination, state, pattern) = value;
++            *partial<states, shared_partials>(in, op.destination, state, pattern) = value;
+             maximum = fmax(value, maximum);
+         }
+     } else if (states == 20) {
+-        const LoadedChild<states> left_data(in, op.left, pattern);
+-        const LoadedChild<states> right_data(in, op.right, pattern);
++        const LoadedChild<states, shared_partials> left_data(in, op.left, pattern);
++        const LoadedChild<states, shared_partials> right_data(in, op.right, pattern);
+         #pragma unroll
+         for (int state = 0; state < states; ++state) {
+             const double value = left_data.dot(left + state * states)
+                                * right_data.dot(right + state * states);
+-            *partial<states>(in, op.destination, state, pattern) = value;
++            *partial<states, shared_partials>(in, op.destination, state, pattern) = value;
+             maximum = fmax(value, maximum);
+         }
+     } else {
+         for (int state = 0; state < states; ++state) {
+-            const double value = transform<states>(in, op.left, left + state * states, pattern)
+-                               * transform<states>(in, op.right, right + state * states, pattern);
+-            *partial<states>(in, op.destination, state, pattern) = value;
++            const double value = transform<states, shared_partials>(in, op.left, left + state * states, pattern)
++                               * transform<states, shared_partials>(in, op.right, right + state * states, pattern);
++            *partial<states, shared_partials>(in, op.destination, state, pattern) = value;
+             maximum = fmax(value, maximum);
+         }
+     }
+     if (maximum > 0.0 && maximum < scale_threshold) {
+         for (int state = 0; state < states; ++state) {
+-            *partial<states>(in, op.destination, state, pattern) /= maximum;
++            *partial<states, shared_partials>(in, op.destination, state, pattern) /= maximum;
+         }
+         return log(maximum);
+     }
+@@ -264,7 +267,7 @@
+     double log_scale;
+ };
+ 
+-template<int states, bool derivatives>
++template<int states, bool derivatives, bool shared_partials = false>
+ __device__ CategoryValue evaluate_category(const DeviceInput &in, int pattern, int category) {
+     const auto &root = in.operations[in.operation_count - 1];
+     double log_scale = 0.0;
+@@ -274,7 +277,7 @@
+         log_scale = in.cached_scale[scale_index];
+     } else {
+         for (int step = 0; step < in.operation_count - 1; ++step) {
+-            log_scale += prune<states>(in, in.operations[step], category, pattern);
++            log_scale += prune<states, shared_partials>(in, in.operations[step], category, pattern);
+         }
+         if (derivatives) {
+             in.cached_scale[scale_index] = log_scale;
+@@ -291,7 +294,7 @@
+             left_value = in.cached_left[cache_index];
+         } else {
+             left_value = in.frequencies[state]
+-                       * transform<states>(in, root.left, left + state * states, pattern);
++                       * transform<states, shared_partials>(in, root.left, left + state * states, pattern);
+             if (derivatives) {
+                 in.cached_left[cache_index] = left_value;
+                 if (root.right >= 0) {
+@@ -312,7 +315,7 @@
+                 d2 = fma(in.second[row + entry], rhs, d2);
+             }
+         } else {
+-            value = transform<states>(in, root.right, right + state * states, pattern);
++            value = transform<states, shared_partials>(in, root.right, right + state * states, pattern);
+             if (derivatives) {
+                 const int row = (category * states + state) * states;
+                 d1 = transform<states>(in, root.right, in.first + row, pattern);
+@@ -384,15 +387,21 @@
+     double log_scale;
+ };
+ 
+-template<int states>
++template<int states, bool shared_partials>
+ __global__ void score_categories(DeviceInput in, std::size_t slice, CategoryScore *category_scores) {
+     const int pattern = blockIdx.x * blockDim.x + threadIdx.x;
+     const int category = blockIdx.y;
+     if (pattern >= in.patterns) {
+         return;
+     }
+-    in.partials += std::size_t(category) * slice;
+-    const auto value = evaluate_category<states, false>(in, pattern, category);
++    if (shared_partials) {
++        // Each thread owns its column for all intermediate states in this tile.
++        extern __shared__ double tile_partials[];
++        in.partials = tile_partials;
++    } else {
++        in.partials += std::size_t(category) * slice;
++    }
++    const auto value = evaluate_category<states, false, shared_partials>(in, pattern, category);
+     category_scores[std::size_t(category) * in.patterns + pattern] =
+         {value.value.log_likelihood, value.log_scale};
+ }
+@@ -427,11 +436,12 @@
+     }
+ }
+ 
+-template<int states>
++template<int states, bool shared_partials = false>
+ void launch_parallel(DeviceInput in, int blocks, std::size_t slice,
+                      CategoryScore *category_scores, cudaStream_t stream) {
+     const dim3 grid(blocks, in.categories);
+-    score_categories<states><<<grid, block_size, 0, stream>>>(in, slice, category_scores);
++    const auto shared_bytes = shared_partials ? slice : 0;
++    score_categories<states, shared_partials><<<grid, block_size, shared_bytes, stream>>>(in, slice, category_scores);
+     check(cudaGetLastError(), "launch rate category pruning");
+     integrate_categories<<<blocks, block_size, 0, stream>>>(in, category_scores);
+     check(cudaGetLastError(), "launch rate category reduction");
+@@ -567,17 +577,23 @@
+             if (!category_scores.get()) {
+                 category_scores.allocate(std::size_t(in.categories) * patterns);
+             }
+-            const auto slice = std::size_t(allocated_slots) * states * patterns;
+-            if (parallel_slots < allocated_slots) {
+-                category_scratch.allocate(slice * in.categories);
+-                parallel_slots = allocated_slots;
+-            }
+-            auto parallel_input = in;
+-            parallel_input.partials = category_scratch.get();
+-            if (states == 4) {
+-                launch_parallel<4>(parallel_input, block_count, slice, category_scores.get(), stream.value);
++            const char *shared = std::getenv("IQGPU_DNA_SHARED_PARTIALS");
++            const auto tile_bytes = std::size_t(allocated_slots) * states * block_size * sizeof(double);
++            if (states == 4 && tile_bytes <= 48 * 1024 && shared && std::strcmp(shared, "1") == 0) {
++                launch_parallel<4, true>(in, block_count, tile_bytes, category_scores.get(), stream.value);
+             } else {
+-                launch_parallel<20>(parallel_input, block_count, slice, category_scores.get(), stream.value);
++                const auto slice = std::size_t(allocated_slots) * states * patterns;
++                if (parallel_slots < allocated_slots) {
++                    category_scratch.allocate(slice * in.categories);
++                    parallel_slots = allocated_slots;
++                }
++                auto parallel_input = in;
++                parallel_input.partials = category_scratch.get();
++                if (states == 4) {
++                    launch_parallel<4>(parallel_input, block_count, slice, category_scores.get(), stream.value);
++                } else {
++                    launch_parallel<20>(parallel_input, block_count, slice, category_scores.get(), stream.value);
++                }
+             }
+         } else {
+             switch (states) {

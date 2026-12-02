@@ -1,0 +1,154 @@
+--- a/native/cuda_likelihood.cu
++++ b/native/cuda_likelihood.cu
+@@ -849,10 +849,10 @@
+     std::size_t coefficient_capacity = 0;
+     std::size_t state_capacity = 0;
+ 
+-    void reserve(std::size_t patterns, int categories, int state_count) {
++    void reserve(std::size_t patterns, int categories, int model_states, int state_count) {
+         const auto results = patterns * categories;
+-        const auto partials = results * 4;
+-        const auto coefficients_size = std::size_t(categories) * 4 * (state_count ? state_count : 1);
++        const auto partials = results * model_states;
++        const auto coefficients_size = std::size_t(categories) * model_states * (state_count ? state_count : 1);
+         if (partials > partial_capacity) {
+             first.allocate(partials);
+             second.allocate(partials);
+@@ -877,17 +877,17 @@
+ 
+ template<bool leaf>
+ __global__ void theta_root_categories_kernel(const double *first, const double *second,
+-    const double *coefficients, const int *states, int patterns, int width, int categories, bool fuse_leaf, double *output) {
++    const double *coefficients, const int *states, int patterns, int width, int categories, int model_states, bool fused, double *output) {
+     const int pattern = blockIdx.x * blockDim.x + threadIdx.x;
+     if (pattern >= patterns) {
+         return;
+     }
+     const int lane = pattern % width;
+     const std::size_t base = std::size_t(pattern - lane) * categories;
+-    const double *a = first + base * 4 + lane;
+-    const double *b = leaf ? nullptr : second + base * 4 + lane;
++    const double *a = first + base * model_states + lane;
++    const double *b = leaf ? nullptr : second + base * model_states + lane;
+     const int state = leaf ? states[pattern] : 0;
+-    const double *values = coefficients + std::size_t(state) * categories * 4;
++    const double *values = coefficients + std::size_t(state) * categories * model_states;
+     for (int category = 0; category < categories; ++category) {
+         double products[4];
+         #pragma unroll
+@@ -895,16 +895,40 @@
+             const double product = __dmul_rn(values[i], a[i * width]);
+             products[i] = leaf ? product : __dmul_rn(product, b[i * width]);
+         }
+-        // The AVX/FMA CPU leaf expression contracts the second term of each pair.
+-        const double low = leaf && fuse_leaf ? __fma_rn(values[1], a[width], products[0])
+-                                            : __dadd_rn(products[0], products[1]);
+-        const double high = leaf && fuse_leaf ? __fma_rn(values[3], a[3 * width], products[2])
+-                                             : __dadd_rn(products[2], products[3]);
+-        output[base + category * width + lane] = __dadd_rn(low, high);
+-        values += 4;
+-        a += 4 * width;
++        double sum;
++        if (model_states == 4 && leaf && fused) {
++            // IQ-TREE's DNA leaf expression contracts the second term of each pair.
++            sum = __dadd_rn(__fma_rn(values[1], a[width], products[0]),
++                            __fma_rn(values[3], a[3 * width], products[2]));
++        } else {
++            const int full_groups = model_states - (model_states % 4);
++            for (int i = 4; i < full_groups; i += 4) {
++                #pragma unroll
++                for (int term = 0; term < 4; ++term) {
++                    const int entry = i + term;
++                    const auto a_value = a[entry * width];
++                    if (leaf) {
++                        products[term] = theta_multiply_add(values[entry], a_value, products[term], fused);
++                    } else {
++                        const auto first_product = __dmul_rn(values[entry], a_value);
++                        products[term] = theta_multiply_add(first_product, b[entry * width], products[term], fused);
++                    }
++                }
++            }
++            if (leaf && model_states != full_groups) {
++                products[0] = theta_multiply_add(values[full_groups], a[full_groups * width], products[0], fused);
++            }
++            sum = __dadd_rn(__dadd_rn(products[0], products[1]), __dadd_rn(products[2], products[3]));
++            if (!leaf && model_states != full_groups) {
++                const auto first_product = __dmul_rn(values[full_groups], a[full_groups * width]);
++                sum = theta_multiply_add(first_product, b[full_groups * width], sum, fused);
++            }
++        }
++        output[base + category * width + lane] = sum;
++        values += model_states;
++        a += model_states * width;
+         if (!leaf) {
+-            b += 4 * width;
++            b += model_states * width;
+         }
+     }
+ }
+@@ -986,18 +1010,19 @@
+ }
+ 
+ int iqgpu_theta_root_categories(const double *first, const double *second, const double *coefficients,
+-    const int *states, int state_count, int patterns, int width, int categories, int fuse_leaf, double *output) {
++    const int *states, int state_count, int patterns, int width, int categories, int model_states, int fused, double *output) {
+     try {
+         if (!first || !coefficients || !output || patterns <= 0
+             || (width != 1 && width != 2 && width != 4 && width != 8)
+             || patterns % width != 0 || categories <= 0 || categories > 32
++            || (model_states != 4 && model_states != 20 && model_states != 61)
+             || (states ? (state_count <= 0 || state_count > 256 || second) : (!second || state_count != 0))) {
+-            throw std::invalid_argument("Invalid DNA spectral root dimensions");
++            throw std::invalid_argument("Invalid spectral root dimensions");
+         }
+         if (states) {
+             for (int pattern = 0; pattern < patterns; ++pattern) {
+                 if (states[pattern] < 0 || states[pattern] >= state_count) {
+-                    throw std::invalid_argument("Invalid DNA spectral tip state");
++                    throw std::invalid_argument("Invalid spectral tip state");
+                 }
+             }
+         }
+@@ -1005,22 +1030,22 @@
+             theta_root_workspace.reset(new ThetaRootWorkspace);
+         }
+         auto &work = *theta_root_workspace;
+-        work.reserve(patterns, categories, state_count);
++        work.reserve(patterns, categories, model_states, state_count);
+         const auto stream = work.stream.value;
+         const std::size_t results = std::size_t(patterns) * categories;
+-        const std::size_t coefficients_size = std::size_t(categories) * 4 * (state_count ? state_count : 1);
+-        work.first.upload_slice(0, results * 4, first, stream);
++        const std::size_t coefficients_size = std::size_t(categories) * model_states * (state_count ? state_count : 1);
++        work.first.upload_slice(0, results * model_states, first, stream);
+         work.coefficients.upload_slice(0, coefficients_size, coefficients, stream);
+         constexpr int threads = 128;
+         const int blocks = (patterns - 1) / threads + 1;
+         if (states) {
+             work.states.upload_slice(0, patterns, states, stream);
+             theta_root_categories_kernel<true><<<blocks, threads, 0, stream>>>(work.first.get(), nullptr,
+-                work.coefficients.get(), work.states.get(), patterns, width, categories, fuse_leaf != 0, work.category_likelihoods.get());
++                work.coefficients.get(), work.states.get(), patterns, width, categories, model_states, fused != 0, work.category_likelihoods.get());
+         } else {
+-            work.second.upload_slice(0, results * 4, second, stream);
++            work.second.upload_slice(0, results * model_states, second, stream);
+             theta_root_categories_kernel<false><<<blocks, threads, 0, stream>>>(work.first.get(), work.second.get(),
+-                work.coefficients.get(), nullptr, patterns, width, categories, false, work.category_likelihoods.get());
++                work.coefficients.get(), nullptr, patterns, width, categories, model_states, fused != 0, work.category_likelihoods.get());
+         }
+         check(cudaGetLastError(), "launch root category likelihood kernel");
+         check(cudaMemcpyAsync(output, work.category_likelihoods.get(), results * sizeof(double),
+--- a/native/likelihood_api.h
++++ b/native/likelihood_api.h
+@@ -35,9 +35,9 @@
+ // Spectral dot product in IQ-TREE 3 SIMD order, before invariant sites, scaling, and log.
+ int iqgpu_theta_likelihood(const double *theta, const double *coefficients, int patterns, int width,
+                            int terms, int fused, double *output);
+-// DNA state dot products for each rate category, in IQ-TREE 3 SIMD order.
++// State dot products for each rate category, in IQ-TREE 3 SIMD order.
+ int iqgpu_theta_root_categories(const double *first, const double *second, const double *coefficients,
+-    const int *states, int state_count, int patterns, int width, int categories, int fuse_leaf, double *output);
++    const int *states, int state_count, int patterns, int width, int categories, int model_states, int fused, double *output);
+ const char *iqgpu_error();
+ void iqgpu_destroy(void *context);
+ }

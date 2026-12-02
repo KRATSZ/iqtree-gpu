@@ -1,0 +1,83 @@
+--- a/native/cuda_likelihood.cu
++++ b/native/cuda_likelihood.cu
+@@ -150,10 +150,12 @@
+ struct LoadedChild {
+     std::uint64_t mask;
+     bool is_tip;
++    int singleton;
+     double values[states];
+ 
+     __device__ LoadedChild(const DeviceInput &in, int child, int pattern) : is_tip(child < 0) {
+         mask = is_tip ? tip_mask<states>(in, child, pattern) : 0;
++        singleton = (mask && (mask & (mask - 1)) == 0) ? __ffs(static_cast<int>(mask)) - 1 : -1;
+         if (child >= 0) {
+             #pragma unroll
+             for (int state = 0; state < states; ++state) {
+@@ -165,6 +167,9 @@
+     __device__ double dot(const double *row) const {
+         double value = 0.0;
+         if (is_tip) {
++            if (singleton >= 0) {
++                return row[singleton];
++            }
+             auto bits = mask;
+             while (bits) {
+                 value += row[__ffs(static_cast<int>(bits)) - 1];
+@@ -178,6 +183,36 @@
+         }
+         return value;
+     }
++
++    __device__ void transform_rows(const double *matrix, double *output) const {
++        if (is_tip && singleton >= 0) {
++            #pragma unroll
++            for (int i = 0; i < states; ++i) {
++                output[i] = matrix[i * states + singleton];
++            }
++        } else if (is_tip) {
++            #pragma unroll
++            for (int i = 0; i < states; ++i) {
++                double value = 0.0;
++                auto bits = mask;
++                while (bits) {
++                    value += matrix[i * states + __ffs(static_cast<int>(bits)) - 1];
++                    bits &= bits - 1;
++                }
++                output[i] = value;
++            }
++        } else {
++            #pragma unroll
++            for (int i = 0; i < states; ++i) {
++                double total = 0.0;
++                #pragma unroll
++                for (int j = 0; j < states; ++j) {
++                    total = fma(matrix[i * states + j], values[j], total);
++                }
++                output[i] = total;
++            }
++        }
++    }
+ };
+ 
+ template<int states>
+@@ -185,7 +220,19 @@
+     const double *left = matrix<states>(in, op.left_matrix, category);
+     const double *right = matrix<states>(in, op.right_matrix, category);
+     double maximum = 0.0;
+-    if (states <= 20) {
++    if (states == 4) {
++        const LoadedChild<states> left_data(in, op.left, pattern);
++        const LoadedChild<states> right_data(in, op.right, pattern);
++        double left_values[states], right_values[states];
++        left_data.transform_rows(left, left_values);
++        right_data.transform_rows(right, right_values);
++        #pragma unroll
++        for (int state = 0; state < states; ++state) {
++            const double value = left_values[state] * right_values[state];
++            *partial<states>(in, op.destination, state, pattern) = value;
++            maximum = fmax(value, maximum);
++        }
++    } else if (states == 20) {
+         const LoadedChild<states> left_data(in, op.left, pattern);
+         const LoadedChild<states> right_data(in, op.right, pattern);
+         #pragma unroll

@@ -1,0 +1,177 @@
+--- a/tree/phylokernelnew.h
++++ b/tree/phylokernelnew.h
+@@ -1409,6 +1409,51 @@
+         len_left = len_right;
+         len_right = etmp;
+ 	}
++
++#ifdef IQTREE_CUDA_THETA
++    if (!SITE_MODEL && nstates == 20 && model->getNMixtures() > 1 && ncat_mix <= 1024
++        && node->degree() == 3 && model_factory->getASC() == ASC_NONE
++        && ptn_lower < ptn_upper && ptn_upper - ptn_lower <= std::size_t(std::numeric_limits<int>::max())
++        && iqtreeCudaMixtureSelected()) {
++        static thread_local std::vector<int> left_tips;
++        static thread_local std::vector<int> right_tips;
++        const auto count = ptn_upper - ptn_lower;
++        const auto scale_offset = ptn_lower * (SAFE_NUMERIC ? ncat_mix : 1);
++        auto prepare_side = [&](PhyloNeighbor *child, const double *matrix, const double *tip_values,
++                                std::vector<int> &tips) {
++            if (!child->node->isLeaf()) {
++                return IqGpuMixtureSide{child->partial_lh + ptn_lower * block, matrix,
++                                       child->scale_num + scale_offset, nullptr};
++            }
++            tips.resize(count);
++            auto row = this->getConvertedSequenceByNumber(child->node->id);
++            for (size_t index = 0; index < count; ++index) {
++                const size_t pattern = ptn_lower + index;
++                tips[index] = pattern < orig_nptn
++                    ? (row ? row[pattern] : aln->at(pattern)[child->node->id]) : aln->STATE_UNKNOWN;
++            }
++            return IqGpuMixtureSide{tip_values, nullptr, nullptr, tips.data()};
++        };
++        const auto state_count = int(aln->STATE_UNKNOWN) + 1;
++        const double *right_tips_table = right->node->isLeaf()
++            ? partial_lh_leaves + std::size_t(state_count) * block : nullptr;
++        const auto a = prepare_side(left, eleft, partial_lh_leaves, left_tips);
++        const auto b = prepare_side(right, eright, right_tips_table, right_tips);
++        const int status = iqgpu_mixture_prune(&a, &b, inv_evec, ptn_invar + ptn_lower,
++            int(count), int(VectorClass::size()), int(ncat_mix), int(denom),
++            int(get_safe_upper_limit(nstates) * nstates), state_count, sse >= LK_AVX_FMA, SAFE_NUMERIC,
++            SCALING_THRESHOLD, SCALING_THRESHOLD_EXP, dad_branch->partial_lh + ptn_lower * block,
++            dad_branch->scale_num + scale_offset);
++        iqtreeCudaMixtureRecord(IqGpuMixtureStage::prune, status);
++        if (status == 0) {
++            if (Params::getInstance().buffer_mem_save) {
++                aligned_free(partial_lh_leaves);
++                aligned_free(echildren);
++            }
++            return;
++        }
++    }
++#endif
+ 
+     if (node->degree() > 3) {
+         /*--------------------- multifurcating node ------------------*/
+@@ -2423,8 +2468,14 @@
+         && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
+         && num_packets > 1 && theta_all && G_matrix && gradient_vector && hessian_diagonal
+         && branch_id >= 0 && branch_id < branchNum && iqtreeCudaThetaSelected(this);
++    const bool use_mixture_packets = !SITE_MODEL && nstates == 20 && model->getNMixtures() > 1
++        && ncat_mix <= 1024 && !isMixlen() && !model->isSiteSpecificModel()
++        && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
++        && theta_all && G_matrix && gradient_vector && hessian_diagonal
++        && branch_id >= 0 && branch_id < branchNum && iqtreeCudaMixtureSelected();
++    const auto packet_sites = use_mixture_packets ? iqgpu_mixture_sites : iqgpu_theta_sites;
+     std::vector<double> packet_coefficients;
+-    if (use_cuda_packets) {
++    if (use_cuda_packets || use_mixture_packets) {
+         packet_coefficients.resize(3 * block);
+         std::copy(val0, val0 + block, packet_coefficients.begin());
+         std::copy(val1, val1 + block, packet_coefficients.begin() + block);
+@@ -2461,14 +2512,16 @@
+         }
+ 
+ #ifdef IQTREE_CUDA_THETA
+-        if (use_cuda_packets && ptn_lower < ptn_upper && ptn_upper <= nptn) {
++        if ((use_cuda_packets || use_mixture_packets) && ptn_lower < ptn_upper && ptn_upper <= nptn) {
+             static thread_local std::vector<double> curvatures;
+             const auto packet_size = ptn_upper - ptn_lower;
+             curvatures.resize(packet_size);
+             double *site_gradient = G_matrix + g_index + ptn_lower;
+-            const int status = iqgpu_theta_sites(theta_all + ptn_lower * block, packet_coefficients.data(),
++            const int status = packet_sites(theta_all + ptn_lower * block, packet_coefficients.data(),
+                 ptn_invar + ptn_lower, int(packet_size), int(VectorClass::size()), int(block), sse >= LK_AVX_FMA,
+                 site_gradient, curvatures.data());
++            if (use_mixture_packets && status != 0)
++                iqtreeCudaMixtureRecord(IqGpuMixtureStage::derivatives, status);
+             if (status == 0) {
+                 VectorClass first(0.0), second(0.0);
+                 for (size_t ptn = ptn_lower; ptn < ptn_upper && ptn < orig_nptn; ptn += VectorClass::size()) {
+@@ -2482,7 +2535,10 @@
+                 if (std::isfinite(gradient) && std::isfinite(curvature)) {
+                     all_df += gradient;
+                     all_ddf += curvature;
+-                    iqtreeCudaRecordThetaPacket();
++                    if (use_mixture_packets)
++                        iqtreeCudaMixtureRecord(IqGpuMixtureStage::derivatives, 0);
++                    else
++                        iqtreeCudaRecordThetaPacket();
+                     continue;
+                 }
+             }
+@@ -2888,10 +2944,14 @@
+     computeBounds<VectorClass>(num_threads, num_packets, nptn, limits);
+ 
+ #ifdef IQTREE_CUDA_THETA
+-    const bool gpu_root = !SITE_MODEL && (nstates == 4 || nstates == 20 || nstates == 61)
++    const bool gpu_mixture_root = !SITE_MODEL && nstates == 20 && model->getNMixtures() > 1
++        && ncat_mix <= 1024 && !model->isSiteSpecificModel() && ASC_type == ASC_NONE
++        && nptn <= std::size_t(std::numeric_limits<int>::max()) && iqtreeCudaMixtureSelected();
++    const bool gpu_root = gpu_mixture_root || (!SITE_MODEL && (nstates == 4 || nstates == 20 || nstates == 61)
+         && ncat_mix == ncat && ncat <= 32
+         && model->getNMixtures() == 1 && !model->isSiteSpecificModel() && ASC_type == ASC_NONE
+-        && nptn <= std::size_t(std::numeric_limits<int>::max()) && iqtreeCudaThetaRootSelected();
++        && nptn <= std::size_t(std::numeric_limits<int>::max()) && iqtreeCudaThetaRootSelected());
++    const auto score_root = gpu_mixture_root ? iqgpu_mixture_root : iqgpu_theta_root_categories;
+     const bool verify_root = gpu_root && iqtreeCudaVerifyThetaScore();
+ #endif
+ 
+@@ -2976,10 +3036,13 @@
+                     states[ptn - ptn_lower] = ptn < orig_nptn
+                         ? (stateRow ? stateRow[ptn] : (aln->at(ptn))[dad->id]) : unknown;
+                 }
+-                gpu_root_ready = iqgpu_theta_root_categories(dad_branch->partial_lh + ptn_lower * block,
++                const int status = score_root(dad_branch->partial_lh + ptn_lower * block,
+                     nullptr, partial_lh_node, states.data(), int(unknown) + 1, int(states.size()),
+                     int(VectorClass::size()), int(ncat_mix), nstates, sse >= LK_AVX_FMA,
+-                    _pattern_lh_cat + ptn_lower * ncat_mix) == 0;
++                    _pattern_lh_cat + ptn_lower * ncat_mix);
++                gpu_root_ready = status == 0;
++                if (gpu_mixture_root)
++                    iqtreeCudaMixtureRecord(IqGpuMixtureStage::root, status);
+                 if (gpu_root_ready) {
+                     iqtreeCudaRecordThetaRoot(true);
+                 }
+@@ -3175,10 +3238,13 @@
+ #ifdef IQTREE_CUDA_THETA
+             bool gpu_root_ready = false;
+             if (gpu_root && ptn_upper > ptn_lower) {
+-                gpu_root_ready = iqgpu_theta_root_categories(node_branch->partial_lh + ptn_lower * block,
++                const int status = score_root(node_branch->partial_lh + ptn_lower * block,
+                     dad_branch->partial_lh + ptn_lower * block, val, nullptr, 0, int(ptn_upper - ptn_lower),
+                     int(VectorClass::size()), int(ncat_mix), nstates, sse >= LK_AVX_FMA,
+-                    _pattern_lh_cat + ptn_lower * ncat_mix) == 0;
++                    _pattern_lh_cat + ptn_lower * ncat_mix);
++                gpu_root_ready = status == 0;
++                if (gpu_mixture_root)
++                    iqtreeCudaMixtureRecord(IqGpuMixtureStage::root, status);
+                 if (gpu_root_ready) {
+                     iqtreeCudaRecordThetaRoot(false);
+                 }
+@@ -3547,15 +3613,22 @@
+     std::vector<double> gpu_dot_products;
+     bool gpu_available = false;
+     bool verify_gpu = false;
+-    if (!SITE_MODEL && nstates == 4 && ncat_mix == ncat && ncat <= 32
++    const bool mixture_score = !SITE_MODEL && nstates == 20 && model->getNMixtures() > 1
++        && ncat_mix <= 1024 && !model->isSiteSpecificModel() && ASC_type == ASC_NONE
++        && nptn <= std::size_t(std::numeric_limits<int>::max()) && iqtreeCudaMixtureSelected();
++    if (mixture_score || (!SITE_MODEL && nstates == 4 && ncat_mix == ncat && ncat <= 32
+         && model->getNMixtures() == 1 && !model->isSiteSpecificModel()
+         && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
+         // Preserve the original score accumulation during candidate fitting.
+         && (!params || !params->dating_mf)
+-        && iqtreeCudaThetaScoreSelected()) {
++        && iqtreeCudaThetaScoreSelected())) {
+         gpu_dot_products.resize(nptn);
+-        gpu_available = iqgpu_theta_likelihood(theta_all, val0, int(nptn), int(VectorClass::size()),
+-            int(block), sse >= LK_AVX_FMA, gpu_dot_products.data()) == 0;
++        const auto score_buffer = mixture_score ? iqgpu_mixture_likelihood : iqgpu_theta_likelihood;
++        const int status = score_buffer(theta_all, val0, int(nptn), int(VectorClass::size()),
++            int(block), sse >= LK_AVX_FMA, gpu_dot_products.data());
++        gpu_available = status == 0;
++        if (mixture_score)
++            iqtreeCudaMixtureRecord(IqGpuMixtureStage::buffered, status);
+         verify_gpu = iqtreeCudaVerifyThetaScore();
+         if (gpu_available) {
+             iqtreeCudaRecordThetaScore();

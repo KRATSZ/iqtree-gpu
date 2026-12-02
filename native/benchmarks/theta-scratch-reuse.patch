@@ -1,0 +1,86 @@
+--- a/native/cuda_likelihood.cu
++++ b/native/cuda_likelihood.cu
+@@ -788,7 +788,35 @@
+     first[pattern] = gradient;
+     curvature[pattern] = theta_multiply_add(-gradient, gradient, __dmul_rn(ddf, inverse), fused);
+ }
++
++struct ThetaWorkspace {
++    DeviceStream stream;
++    DeviceBuffer<double> theta, coefficients, invariant, first, curvature;
++    std::size_t theta_capacity = 0;
++    std::size_t coefficient_capacity = 0;
++    std::size_t pattern_capacity = 0;
+ 
++    void reserve(std::size_t patterns, std::size_t terms) {
++        const auto theta_size = patterns * terms;
++        if (theta_size > theta_capacity) {
++            theta.allocate(theta_size);
++            theta_capacity = theta_size;
++        }
++        if (3 * terms > coefficient_capacity) {
++            coefficients.allocate(3 * terms);
++            coefficient_capacity = 3 * terms;
++        }
++        if (patterns > pattern_capacity) {
++            invariant.allocate(patterns);
++            first.allocate(patterns);
++            curvature.allocate(patterns);
++            pattern_capacity = patterns;
++        }
++    }
++};
++
++thread_local std::unique_ptr<ThetaWorkspace> spectral_workspace;
++
+ }  // namespace
+ 
+ int iqgpu_theta_sites(const double *theta, const double *coefficients, const double *invariant,
+@@ -799,26 +827,32 @@
+             || patterns % width != 0 || terms < 4 || terms > 128 || terms % 4 != 0) {
+             throw std::invalid_argument("Invalid DNA spectral derivative dimensions");
+         }
+-        DeviceStream stream;
+-        DeviceBuffer<double> device_theta, device_coefficients, device_invariant, device_first, device_curvature;
+-        device_theta.allocate(std::size_t(patterns) * terms);
+-        device_coefficients.allocate(3 * terms);
+-        device_invariant.allocate(patterns);
+-        device_first.allocate(patterns);
+-        device_curvature.allocate(patterns);
+-        device_theta.upload(theta, stream.value);
+-        device_coefficients.upload(coefficients, stream.value);
+-        device_invariant.upload(invariant, stream.value);
++        if (!spectral_workspace) {
++            spectral_workspace.reset(new ThetaWorkspace);
++        }
++        auto &work = *spectral_workspace;
++        work.reserve(patterns, terms);
++        const auto stream = work.stream.value;
++        work.theta.upload_slice(0, std::size_t(patterns) * terms, theta, stream);
++        work.coefficients.upload_slice(0, 3 * terms, coefficients, stream);
++        work.invariant.upload_slice(0, patterns, invariant, stream);
+         const int threads = 128;
+         const int blocks = (patterns - 1) / threads + 1;
+-        theta_sites_kernel<<<blocks, threads, 0, stream.value>>>(device_theta.get(), device_coefficients.get(),
+-            device_invariant.get(), patterns, width, terms, fused != 0, device_first.get(), device_curvature.get());
++        theta_sites_kernel<<<blocks, threads, 0, stream>>>(work.theta.get(), work.coefficients.get(),
++            work.invariant.get(), patterns, width, terms, fused != 0, work.first.get(), work.curvature.get());
+         check(cudaGetLastError(), "launch spectral derivative kernel");
+-        device_first.download_async(first, stream.value);
+-        device_curvature.download_async(curvature, stream.value);
+-        check(cudaStreamSynchronize(stream.value), "compute spectral derivatives");
++        const std::size_t bytes = std::size_t(patterns) * sizeof(double);
++        check(cudaMemcpyAsync(first, work.first.get(), bytes, cudaMemcpyDeviceToHost, stream),
++              "download spectral gradient");
++        check(cudaMemcpyAsync(curvature, work.curvature.get(), bytes, cudaMemcpyDeviceToHost, stream),
++              "download spectral curvature");
++        check(cudaStreamSynchronize(stream), "compute spectral derivatives");
+         return 0;
+     } catch (const std::exception &error) {
++        if (spectral_workspace) {
++            cudaStreamSynchronize(spectral_workspace->stream.value);
++            spectral_workspace.reset();
++        }
+         last_error = error.what();
+         return -1;
+     }

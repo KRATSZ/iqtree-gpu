@@ -1,0 +1,41 @@
+--- a/tree/phylotreesse.cpp
++++ b/tree/phylotreesse.cpp
+@@ -238,6 +238,38 @@
+     }
+ #endif
+ 	(this->*computeLikelihoodDervPointer)(dad_branch, dad, df, ddf);
++    const char *prefix = std::getenv("IQTREE_CAPTURE_THETA");
++    if (!prefix || !theta_computed || num_threads != 1 || num_packets != 1 || isMixlen() || isSuperTree()
++        || !aln || aln->num_states != 4 || !model || model->getNMixtures() != 1 || model->isSiteSpecificModel()
++        || !site_rate || site_rate->getPInvar() != 0.0 || !model_factory || model_factory->getASC() != ASC_NONE) {
++        return;
++    }
++    const int categories = site_rate->getNRate();
++    static bool captured[33] = {};
++    if (categories < 1 || categories > 32 || captured[categories]) {
++        return;
++    }
++    const size_t block = categories * 4;
++    const size_t patterns = aln->getNPattern();
++    const size_t padded = ((patterns + vector_size - 1) / vector_size) * vector_size;
++    const size_t stride = get_safe_upper_limit(block);
++    const std::string filename = std::string(prefix) + "-" + std::to_string(categories) + ".bin";
++    auto *output = std::fopen(filename.c_str(), "wb");
++    if (!output) {
++        return;
++    }
++    const uint64_t shape[] = {patterns, padded, size_t(vector_size), block, size_t(sse)};
++    const double derivatives[] = {*df, *ddf};
++    std::fwrite(shape, sizeof(shape[0]), sizeof(shape)/sizeof(shape[0]), output);
++    std::fwrite(derivatives, sizeof(double), 2, output);
++    for (size_t coefficient = 0; coefficient < 3; ++coefficient) {
++        std::fwrite(buffer_partial_lh + coefficient * stride, sizeof(double), block, output);
++    }
++    std::fwrite(theta_all, sizeof(double), padded * block, output);
++    std::fwrite(ptn_freq, sizeof(double), padded, output);
++    std::fwrite(ptn_invar, sizeof(double), padded, output);
++    std::fclose(output);
++    captured[categories] = true;
+ }
+ 
+ 

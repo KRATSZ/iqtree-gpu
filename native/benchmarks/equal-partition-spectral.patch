@@ -1,0 +1,14 @@
+--- a/native/iqtree/gpu_bridge.cpp
++++ b/native/iqtree/gpu_bridge.cpp
+@@ -355,4 +355,11 @@
+     }();
+     const auto &params = Params::getInstance();
++    static const bool try_equal = [] {
++        const char *value = std::getenv("IQTREE_CUDA_EQUAL_PARTITION_SPECTRAL");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    if (try_equal && params.partition_file && params.partition_type == BRLEN_FIX
++        && tree && tree->aln && tree->aln->num_states == 4)
++        return iqtreeCudaSelected();
+     return enabled && params.partition_file && params.partition_type == BRLEN_SCALE && iqtreeCudaSelected();
+ }

@@ -1,0 +1,14 @@
+--- a/tree/phylotreesse.cpp
++++ b/tree/phylotreesse.cpp
+@@ -222,6 +222,11 @@
+ void PhyloTree::computeLikelihoodDerv(PhyloNeighbor *dad_branch, PhyloNode *dad, double *df, double *ddf) {
+ #ifdef IQTREE_USE_CUDA
+     IqGpuResult gpu{};
+     if (params && params->dating_method.empty() && tryIqtreeCudaBranch(*this, dad_branch, dad, gpu)) {
++        if (params->partition_file && iqtreeCudaPartitionDerivativeCheckSelected()) {
++            (this->*computeLikelihoodDervPointer)(dad_branch, dad, df, ddf);
++            iqtreeCudaRecordPartitionDerivativeCheck(*df, *ddf, gpu);
++            return;
++        }
+         if (!central_partial_lh) {
+             initializeAllPartialLh();

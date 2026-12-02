@@ -1,0 +1,11 @@
+--- a/native/iqtree/gpu_bridge.cpp
++++ b/native/iqtree/gpu_bridge.cpp
+@@ -303,7 +303,7 @@
+ bool iqtreeCudaThetaSelected() {
+     static const bool enabled = [] {
+         const char *value = std::getenv("IQTREE_CUDA_LINKED_THETA");
+-        return value && std::strcmp(value, "1") == 0;
++        return !value || std::strcmp(value, "1") == 0;
+     }();
+     const auto &params = Params::getInstance();
+     return enabled && params.partition_file && params.partition_type == BRLEN_SCALE && iqtreeCudaSelected();

@@ -1,0 +1,230 @@
+--- a/native/cuda_likelihood.cu
++++ b/native/cuda_likelihood.cu
+@@ -817,6 +817,99 @@
+ 
+ thread_local std::unique_ptr<ThetaWorkspace> spectral_workspace;
+ 
++struct ThetaRootWorkspace {
++    DeviceStream stream;
++    DeviceBuffer<double> first, second, coefficients, category_likelihoods;
++    DeviceBuffer<int> states;
++    std::size_t partial_capacity = 0;
++    std::size_t result_capacity = 0;
++    std::size_t coefficient_capacity = 0;
++    std::size_t state_capacity = 0;
++
++    void reserve(std::size_t patterns, int categories, int model_states, int state_count) {
++        const auto results = patterns * categories;
++        const auto partials = results * model_states;
++        const auto coefficients_size = std::size_t(categories) * model_states * (state_count ? state_count : 1);
++        if (partials > partial_capacity) {
++            first.allocate(partials);
++            second.allocate(partials);
++            partial_capacity = partials;
++        }
++        if (results > result_capacity) {
++            category_likelihoods.allocate(results);
++            result_capacity = results;
++        }
++        if (coefficients_size > coefficient_capacity) {
++            coefficients.allocate(coefficients_size);
++            coefficient_capacity = coefficients_size;
++        }
++        if (state_count && patterns > state_capacity) {
++            states.allocate(patterns);
++            state_capacity = patterns;
++        }
++    }
++};
++
++thread_local std::unique_ptr<ThetaRootWorkspace> theta_root_workspace;
++
++template<bool leaf>
++__global__ void theta_root_categories_kernel(const double *first, const double *second,
++    const double *coefficients, const int *states, int patterns, int width, int categories, int model_states, bool fused, double *output) {
++    const int pattern = blockIdx.x * blockDim.x + threadIdx.x;
++    if (pattern >= patterns) {
++        return;
++    }
++    const int lane = pattern % width;
++    const std::size_t base = std::size_t(pattern - lane) * categories;
++    const double *a = first + base * model_states + lane;
++    const double *b = leaf ? nullptr : second + base * model_states + lane;
++    const int state = leaf ? states[pattern] : 0;
++    const double *values = coefficients + std::size_t(state) * categories * model_states;
++    for (int category = 0; category < categories; ++category) {
++        double products[4];
++        #pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const double product = __dmul_rn(values[i], a[i * width]);
++            products[i] = leaf ? product : __dmul_rn(product, b[i * width]);
++        }
++        double sum;
++        if (model_states == 4 && leaf && fused) {
++            // IQ-TREE's DNA leaf expression contracts the second term of each pair.
++            sum = __dadd_rn(__fma_rn(values[1], a[width], products[0]),
++                            __fma_rn(values[3], a[3 * width], products[2]));
++        } else {
++            const int full_groups = model_states - (model_states % 4);
++            for (int i = 4; i < full_groups; i += 4) {
++                #pragma unroll
++                for (int term = 0; term < 4; ++term) {
++                    const int entry = i + term;
++                    const auto a_value = a[entry * width];
++                    if (leaf) {
++                        products[term] = theta_multiply_add(values[entry], a_value, products[term], fused);
++                    } else {
++                        const auto first_product = __dmul_rn(values[entry], a_value);
++                        products[term] = theta_multiply_add(first_product, b[entry * width], products[term], fused);
++                    }
++                }
++            }
++            if (leaf && model_states != full_groups) {
++                products[0] = theta_multiply_add(values[full_groups], a[full_groups * width], products[0], fused);
++            }
++            sum = __dadd_rn(__dadd_rn(products[0], products[1]), __dadd_rn(products[2], products[3]));
++            if (!leaf && model_states != full_groups) {
++                const auto first_product = __dmul_rn(values[full_groups], a[full_groups * width]);
++                sum = theta_multiply_add(first_product, b[full_groups * width], sum, fused);
++            }
++        }
++        output[base + category * width + lane] = sum;
++        values += model_states;
++        a += model_states * width;
++        if (!leaf) {
++            b += model_states * width;
++        }
++    }
++}
++
+ }  // namespace
+ 
+ int iqgpu_theta_fractions(const double *theta, const double *coefficients, const double *invariant,
+@@ -858,5 +951,58 @@
+     }
+ }
+ 
++int iqgpu_theta_root_categories(const double *first, const double *second, const double *coefficients,
++    const int *states, int state_count, int patterns, int width, int categories, int model_states, int fused, double *output) {
++    try {
++        if (!first || !coefficients || !output || patterns <= 0
++            || (width != 1 && width != 2 && width != 4 && width != 8)
++            || patterns % width != 0 || categories <= 0 || categories > 32
++            || (model_states != 4 && model_states != 20 && model_states != 61)
++            || (states ? (state_count <= 0 || state_count > 256 || second) : (!second || state_count != 0))) {
++            throw std::invalid_argument("Invalid spectral root dimensions");
++        }
++        if (states) {
++            for (int pattern = 0; pattern < patterns; ++pattern) {
++                if (states[pattern] < 0 || states[pattern] >= state_count) {
++                    throw std::invalid_argument("Invalid spectral tip state");
++                }
++            }
++        }
++        if (!theta_root_workspace) {
++            theta_root_workspace.reset(new ThetaRootWorkspace);
++        }
++        auto &work = *theta_root_workspace;
++        work.reserve(patterns, categories, model_states, state_count);
++        const auto stream = work.stream.value;
++        const std::size_t results = std::size_t(patterns) * categories;
++        const std::size_t coefficients_size = std::size_t(categories) * model_states * (state_count ? state_count : 1);
++        work.first.upload_slice(0, results * model_states, first, stream);
++        work.coefficients.upload_slice(0, coefficients_size, coefficients, stream);
++        constexpr int threads = 128;
++        const int blocks = (patterns - 1) / threads + 1;
++        if (states) {
++            work.states.upload_slice(0, patterns, states, stream);
++            theta_root_categories_kernel<true><<<blocks, threads, 0, stream>>>(work.first.get(), nullptr,
++                work.coefficients.get(), work.states.get(), patterns, width, categories, model_states, fused != 0, work.category_likelihoods.get());
++        } else {
++            work.second.upload_slice(0, results * model_states, second, stream);
++            theta_root_categories_kernel<false><<<blocks, threads, 0, stream>>>(work.first.get(), work.second.get(),
++                work.coefficients.get(), nullptr, patterns, width, categories, model_states, fused != 0, work.category_likelihoods.get());
++        }
++        check(cudaGetLastError(), "launch root category likelihood kernel");
++        check(cudaMemcpyAsync(output, work.category_likelihoods.get(), results * sizeof(double),
++                             cudaMemcpyDeviceToHost, stream), "download root category likelihoods");
++        check(cudaStreamSynchronize(stream), "compute root category likelihoods");
++        return 0;
++    } catch (const std::exception &error) {
++        if (theta_root_workspace) {
++            cudaStreamSynchronize(theta_root_workspace->stream.value);
++            theta_root_workspace.reset();
++        }
++        last_error = error.what();
++        return -1;
++    }
++}
++
+ const char *iqgpu_error() { return last_error.c_str(); }
+ void iqgpu_destroy(void *handle) { delete static_cast<Context *>(handle); }
+--- a/native/likelihood_api.h
++++ b/native/likelihood_api.h
+@@ -32,6 +32,9 @@
+ // Normalized DNA derivatives before IQ-TREE 2 applies weights, in CPU SIMD order.
+ int iqgpu_theta_fractions(const double *theta, const double *coefficients, const double *invariant,
+                       int patterns, int width, int terms, int fused, double *first, double *second_fraction);
++// State dot products for each rate category, in IQ-TREE 3 SIMD order.
++int iqgpu_theta_root_categories(const double *first, const double *second, const double *coefficients,
++    const int *states, int state_count, int patterns, int width, int categories, int model_states, int fused, double *output);
+ const char *iqgpu_error();
+ void iqgpu_destroy(void *context);
+ }
+--- a/native/iqtree/gpu_bridge.cpp
++++ b/native/iqtree/gpu_bridge.cpp
+@@ -20,12 +20,16 @@
+ struct Statistics {
+     std::atomic<unsigned long> calls{0};
+     std::atomic<unsigned long> fallbacks{0};
++    std::atomic<unsigned long> theta_roots[2]{};
++    std::atomic<unsigned long> theta_root_mismatches{0};
+     bool trace = std::getenv("IQTREE_CUDA_TRACE") != nullptr;
+ 
+     ~Statistics() {
+         if (trace) {
+             std::fprintf(stderr, "IQTREE_CUDA_STATS derivative_calls=%lu fallback_errors=%lu\n",
+                          calls.load(), fallbacks.load());
++            std::fprintf(stderr, "IQTREE_CUDA_THETA_ROOTS leaf=%lu internal=%lu mismatched_vectors=%lu\n",
++                         theta_roots[0].load(), theta_roots[1].load(), theta_root_mismatches.load());
+         }
+     }
+ };
+@@ -300,6 +304,27 @@
+     }
+ }
+ 
++bool iqtreeCudaThetaRootSelected() {
++    static const bool enabled = [] {
++        const char *value = std::getenv("IQTREE_CUDA_THETA_ROOT_SCORE");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    return enabled && !Params::getInstance().partition_file && iqtreeCudaSelected();
++}
++
++void iqtreeCudaRecordThetaRoot(bool leaf) {
++    statistics().theta_roots[leaf ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
++}
++
++void iqtreeCudaThetaRootMismatch() {
++    statistics().theta_root_mismatches.fetch_add(1, std::memory_order_relaxed);
++}
++
++bool iqtreeCudaVerifyThetaScore() {
++    static const bool enabled = std::getenv("IQTREE_CUDA_VERIFY_THETA_SCORE") != nullptr;
++    return enabled;
++}
++
+ bool iqtreeCudaThetaSelected() {
+     static const bool enabled = [] {
+         const char *value = std::getenv("IQTREE_CUDA_LINKED_THETA");
+--- a/native/iqtree/gpu_bridge.h
++++ b/native/iqtree/gpu_bridge.h
+@@ -12,3 +12,7 @@
+ 
+ bool iqtreeCudaThetaSelected();
+ void iqtreeCudaRecordTheta();
++bool iqtreeCudaThetaRootSelected();
++bool iqtreeCudaVerifyThetaScore();
++void iqtreeCudaRecordThetaRoot(bool leaf);
++void iqtreeCudaThetaRootMismatch();

@@ -1,0 +1,31 @@
+--- a/tree/phylokernelnew.h
++++ b/tree/phylokernelnew.h
+@@ -2844,7 +2844,8 @@
+     computeBounds<VectorClass>(num_threads, num_packets, nptn, limits);
+ 
+ #ifdef IQTREE_CUDA_THETA
+-    const bool gpu_root = !SITE_MODEL && nstates == 4 && ncat_mix == ncat && ncat <= 32
++    const bool gpu_root = !SITE_MODEL && (nstates == 4 || nstates == 20 || nstates == 61)
++        && ncat_mix == ncat && ncat <= 32
+         && model->getNMixtures() == 1 && !model->isSiteSpecificModel() && ASC_type == ASC_NONE
+         && nptn <= std::size_t(std::numeric_limits<int>::max()) && iqtreeCudaThetaRootSelected();
+     const bool verify_root = gpu_root && iqtreeCudaVerifyThetaScore();
+@@ -2933,7 +2934,7 @@
+                 }
+                 gpu_root_ready = iqgpu_theta_root_categories(dad_branch->partial_lh + ptn_lower * block,
+                     nullptr, partial_lh_node, states.data(), int(unknown) + 1, int(states.size()),
+-                    int(VectorClass::size()), int(ncat_mix), sse >= LK_AVX_FMA,
++                    int(VectorClass::size()), int(ncat_mix), nstates, sse >= LK_AVX_FMA,
+                     _pattern_lh_cat + ptn_lower * ncat_mix) == 0;
+                 if (gpu_root_ready) {
+                     iqtreeCudaRecordThetaRoot(true);
+@@ -3132,7 +3133,8 @@
+             if (gpu_root && ptn_upper > ptn_lower) {
+                 gpu_root_ready = iqgpu_theta_root_categories(node_branch->partial_lh + ptn_lower * block,
+                     dad_branch->partial_lh + ptn_lower * block, val, nullptr, 0, int(ptn_upper - ptn_lower),
+-                    int(VectorClass::size()), int(ncat_mix), false, _pattern_lh_cat + ptn_lower * ncat_mix) == 0;
++                    int(VectorClass::size()), int(ncat_mix), nstates, sse >= LK_AVX_FMA,
++                    _pattern_lh_cat + ptn_lower * ncat_mix) == 0;
+                 if (gpu_root_ready) {
+                     iqtreeCudaRecordThetaRoot(false);
+                 }

@@ -1,0 +1,85 @@
+--- a/native/cuda_likelihood.cu
++++ b/native/cuda_likelihood.cu
+@@ -772,8 +772,8 @@
+     return __dadd_rn(even, odd);
+ }
+ 
+-__global__ void theta_sites_kernel(const double *theta, const double *coefficients, const double *invariant,
+-                                   int patterns, int width, int terms, bool fused, double *first, double *curvature) {
++__global__ void theta_fractions_kernel(const double *theta, const double *coefficients, const double *invariant,
++                                   int patterns, int width, int terms, bool fused, double *first, double *second_fraction) {
+     const int pattern = blockIdx.x * blockDim.x + threadIdx.x;
+     if (pattern >= patterns) {
+         return;
+@@ -786,12 +786,12 @@
+     const double inverse = __ddiv_rn(1.0, __dadd_rn(fabs(likelihood), invariant[pattern]));
+     const double gradient = __dmul_rn(df, inverse);
+     first[pattern] = gradient;
+-    curvature[pattern] = theta_multiply_add(-gradient, gradient, __dmul_rn(ddf, inverse), fused);
++    second_fraction[pattern] = __dmul_rn(ddf, inverse);
+ }
+ 
+ struct ThetaWorkspace {
+     DeviceStream stream;
+-    DeviceBuffer<double> theta, coefficients, invariant, first, curvature;
++    DeviceBuffer<double> theta, coefficients, invariant, first, second_fraction;
+     std::size_t theta_capacity = 0;
+     std::size_t coefficient_capacity = 0;
+     std::size_t pattern_capacity = 0;
+@@ -809,7 +809,7 @@
+         if (patterns > pattern_capacity) {
+             invariant.allocate(patterns);
+             first.allocate(patterns);
+-            curvature.allocate(patterns);
++            second_fraction.allocate(patterns);
+             pattern_capacity = patterns;
+         }
+     }
+@@ -819,10 +819,10 @@
+ 
+ }  // namespace
+ 
+-int iqgpu_theta_sites(const double *theta, const double *coefficients, const double *invariant,
+-                      int patterns, int width, int terms, int fused, double *first, double *curvature) {
++int iqgpu_theta_fractions(const double *theta, const double *coefficients, const double *invariant,
++                      int patterns, int width, int terms, int fused, double *first, double *second_fraction) {
+     try {
+-        if (!theta || !coefficients || !invariant || !first || !curvature || patterns <= 0
++        if (!theta || !coefficients || !invariant || !first || !second_fraction || patterns <= 0
+             || (width != 1 && width != 2 && width != 4 && width != 8)
+             || patterns % width != 0 || terms < 4 || terms > 128 || terms % 4 != 0) {
+             throw std::invalid_argument("Invalid DNA spectral derivative dimensions");
+@@ -838,14 +838,14 @@
+         work.invariant.upload_slice(0, patterns, invariant, stream);
+         const int threads = 128;
+         const int blocks = (patterns - 1) / threads + 1;
+-        theta_sites_kernel<<<blocks, threads, 0, stream>>>(work.theta.get(), work.coefficients.get(),
+-            work.invariant.get(), patterns, width, terms, fused != 0, work.first.get(), work.curvature.get());
++        theta_fractions_kernel<<<blocks, threads, 0, stream>>>(work.theta.get(), work.coefficients.get(),
++            work.invariant.get(), patterns, width, terms, fused != 0, work.first.get(), work.second_fraction.get());
+         check(cudaGetLastError(), "launch spectral derivative kernel");
+         const std::size_t bytes = std::size_t(patterns) * sizeof(double);
+         check(cudaMemcpyAsync(first, work.first.get(), bytes, cudaMemcpyDeviceToHost, stream),
+               "download spectral gradient");
+-        check(cudaMemcpyAsync(curvature, work.curvature.get(), bytes, cudaMemcpyDeviceToHost, stream),
+-              "download spectral curvature");
++        check(cudaMemcpyAsync(second_fraction, work.second_fraction.get(), bytes, cudaMemcpyDeviceToHost, stream),
++              "download spectral second_fraction");
+         check(cudaStreamSynchronize(stream), "compute spectral derivatives");
+         return 0;
+     } catch (const std::exception &error) {
+--- a/native/likelihood_api.h
++++ b/native/likelihood_api.h
+@@ -29,9 +29,9 @@
+ int iqgpu_set_matrix(void *context, int index, const double *matrix);
+ int iqgpu_score(void *context, const double *first, const double *second,
+                 IqGpuResult *result, double *site_log_likelihoods);
+-// One DNA derivative and curvature per pattern, in the CPU SIMD layout.
+-int iqgpu_theta_sites(const double *theta, const double *coefficients, const double *invariant,
+-                      int patterns, int width, int terms, int fused, double *first, double *curvature);
++// Normalized DNA derivatives before IQ-TREE 2 applies weights, in CPU SIMD order.
++int iqgpu_theta_fractions(const double *theta, const double *coefficients, const double *invariant,
++                      int patterns, int width, int terms, int fused, double *first, double *second_fraction);
+ const char *iqgpu_error();
+ void iqgpu_destroy(void *context);
+ }

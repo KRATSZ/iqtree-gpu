@@ -1,0 +1,146 @@
+--- a/tree/phylosupertreeplen.cpp
++++ b/tree/phylosupertreeplen.cpp
+@@ -10,6 +10,7 @@
+ #include "model/partitionmodelplen.h"
+ #include <string.h>
+ #include "utils/timeutil.h"
++#include "utils/partition_sum_order.h"
+ 
+ 
+ 
+@@ -313,6 +314,7 @@
+ 
+ 	double tree_lh = 0.0;
+ 	int ntrees = size();
++    const bool ordered = useOrderedPartitionSums();
+ 
+ 	if (!central_partial_lh) initializeAllPartialLh();
+ 
+@@ -338,13 +340,16 @@
+ 				nei1_part->length += lambda*part_info[part].part_rate;
+ 				nei2_part->length += lambda*part_info[part].part_rate;
+ 				part_info[part].cur_score = at(part)->computeLikelihoodBranch(nei2_part,(PhyloNode*)nei1_part->node);
+-				tree_lh += part_info[part].cur_score;
+ 			} else {
+ 				if (part_info[part].cur_score == 0.0)
+ 					part_info[part].cur_score = at(part)->computeLikelihood();
+-				tree_lh += part_info[part].cur_score;
+ 			}
+-		}
++            if (!ordered) tree_lh += part_info[part].cur_score;
++		}
++    if (ordered) {
++        for (int j = 0; j < ntrees; ++j)
++            tree_lh += part_info[part_order_by_nptn[j]].cur_score;
++    }
+     return -tree_lh;
+ }
+ 
+@@ -371,6 +376,9 @@
+ 	double ddf = 0.0;
+ 
+ 	int ntrees = size();
++    const bool ordered = useOrderedPartitionSums();
++    DoubleVector partition_df(ordered ? ntrees : 0, 0.0);
++    DoubleVector partition_ddf(ordered ? ntrees : 0, 0.0);
+ 
+ 	if (!central_partial_lh) initializeAllPartialLh();
+ 
+@@ -404,13 +412,24 @@
+                 outError("shit!!   ",__func__);
+             }
+             at(part)->computeLikelihoodDerv(nei2_part,(PhyloNode*)nei1_part->node, &df_aux, &ddf_aux);
+-            df += part_info[part].part_rate*df_aux;
+-            ddf += part_info[part].part_rate*part_info[part].part_rate*ddf_aux;
++            if (ordered) {
++                partition_df[partid] = part_info[part].part_rate*df_aux;
++                partition_ddf[partid] = part_info[part].part_rate*part_info[part].part_rate*ddf_aux;
++            } else {
++                df += part_info[part].part_rate*df_aux;
++                ddf += part_info[part].part_rate*part_info[part].part_rate*ddf_aux;
++            }
+         }
+         else {
+             if (part_info[part].cur_score == 0.0) {
+                 part_info[part].cur_score = at(part)->computeLikelihood();
+             }
++        }
++    }
++    if (ordered) {
++        for (int j = 0; j < ntrees; ++j) {
++            df += partition_df[j];
++            ddf += partition_ddf[j];
+         }
+     }
+     df_ret = -df;
+--- a/tree/phylosupertree.cpp
++++ b/tree/phylosupertree.cpp
+@@ -23,6 +23,7 @@
+ #include "main/phylotesting.h"
+ #include "model/partitionmodel.h"
+ #include "utils/MPIHelper.h"
++#include "utils/partition_sum_order.h"
+ 
+ PhyloSuperTree::PhyloSuperTree()
+  : IQTree()
+@@ -715,6 +716,7 @@
+ 			pattern_lh += at(i)->getAlnNPattern();
+ 		}
+ 	} else {
++        const bool ordered = useOrderedPartitionSums();
+         if (part_order.empty()) computePartitionOrder();
+ 		#ifdef _OPENMP
+ 		#pragma omp parallel for reduction(+: tree_lh) schedule(dynamic) if(num_threads > 1)
+@@ -722,8 +724,12 @@
+ 		for (int j = 0; j < ntrees; j++) {
+             int i = part_order[j];
+ 			part_info[i].cur_score = at(i)->computeLikelihood();
+-			tree_lh += part_info[i].cur_score;
+-		}
++            if (!ordered) tree_lh += part_info[i].cur_score;
++		}
++        if (ordered) {
++            for (int j = 0; j < ntrees; ++j)
++                tree_lh += part_info[part_order[j]].cur_score;
++        }
+ 	}
+ 	return tree_lh;
+ }
+--- a/model/partitionmodelplen.cpp
++++ b/model/partitionmodelplen.cpp
+@@ -9,6 +9,7 @@
+ #include <stdio.h>
+ #include "model/partitionmodelplen.h"
+ #include "utils/timeutil.h"
++#include "utils/partition_sum_order.h"
+ #include "model/modelmarkov.h"
+ 
+ /**********************************************************
+@@ -76,6 +77,7 @@
+     PhyloSuperTreePlen *tree = (PhyloSuperTreePlen*)site_rate->getTree();
+     double tree_lh = 0.0, cur_lh = 0.0;
+     int ntrees = tree->size();
++    const bool ordered = useOrderedPartitionSums();
+     
+     
+     //tree->initPartitionInfo(); // FOR OLGA: needed here
+@@ -111,7 +113,7 @@
+                                        tree->part_info[part].cur_score);
+             if (tree->part_info[part].cur_score == 0.0)
+                 tree->part_info[part].cur_score = tree->at(part)->computeLikelihood();
+-            cur_lh += tree->part_info[part].cur_score;
++            if (!ordered) cur_lh += tree->part_info[part].cur_score;
+             
+             
+             // normalize rates s.t. branch lengths are #subst per site
+@@ -124,6 +126,10 @@
+                 tree->part_info[part].part_rate *= mean_rate;
+             }
+             
++        }
++        if (ordered) {
++            for (int j = 0; j < ntrees; ++j)
++                cur_lh += tree->part_info[tree->part_order[j]].cur_score;
+         }
+         if (tree->params->link_alpha) {
+             cur_lh = optimizeLinkedAlpha(write_info, gradient_epsilon);

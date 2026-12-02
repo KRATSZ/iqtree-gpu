@@ -1,0 +1,39 @@
+--- a/tree/phylotreesse.cpp
++++ b/tree/phylotreesse.cpp
+@@ -226,14 +226,34 @@
+         if (!central_partial_lh) {
+             initializeAllPartialLh();
+         }
++        // Diagnostic build: compare the two derivatives at the same branch state.
++        static const std::string probe = [] {
++            const char *setting = std::getenv("IQTREE_CUDA_LINKED_PROBE");
++            return std::string(setting ? setting : "");
++        }();
++        const bool checked = probe == "keep-theta" || probe == "discard-theta" || probe == "cpu-result";
++        if (checked) {
++            double cpu_first, cpu_second;
++            (this->*computeLikelihoodDervPointer)(dad_branch, dad, &cpu_first, &cpu_second);
++            std::fprintf(stderr, "LINKED_DERV,%d,%d,%zu,%.17g,%.17g,%.17g,%.17g,%.17g,%.17g\n",
++                         dad->id, dad_branch->node->id, aln->getNPattern(), dad_branch->length,
++                         gpu.log_likelihood, cpu_first, gpu.first, cpu_second, gpu.second);
++            if (probe == "cpu-result") {
++                *df = cpu_first;
++                *ddf = cpu_second;
++                return;
++            }
++        }
+         *df = gpu.first;
+         *ddf = gpu.second;
+         if (gradient_vector && hessian_diagonal && dad_branch->id >= 0 && dad_branch->id < branchNum) {
+             gradient_vector[dad_branch->id] = *df;
+             hessian_diagonal[dad_branch->id] = *ddf;
+         }
+-        // The native CUDA path leaves the SIMD theta cache invalid.
+-        theta_computed = false;
++        // Retain the reference cache only in the corresponding diagnostic mode.
++        if (probe != "keep-theta") {
++            theta_computed = false;
++        }
+         return;
+     }
+ #endif

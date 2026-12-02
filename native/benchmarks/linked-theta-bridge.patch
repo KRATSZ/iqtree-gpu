@@ -1,0 +1,38 @@
+--- a/native/iqtree/gpu_bridge.cpp
++++ b/native/iqtree/gpu_bridge.cpp
+@@ -300,7 +300,26 @@
+     }
+ }
+ 
++bool iqtreeCudaThetaSelected() {
++    static const bool enabled = [] {
++        const char *value = std::getenv("IQTREE_CUDA_LINKED_THETA");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    const auto &params = Params::getInstance();
++    return enabled && params.partition_file && params.partition_type == BRLEN_SCALE && iqtreeCudaSelected();
++}
++
++void iqtreeCudaRecordTheta() {
++    auto &stats = statistics();
++    if (stats.calls.fetch_add(1, std::memory_order_relaxed) == 0) {
++        std::fprintf(stderr, "IQTREE_CUDA_ACTIVE FP64 branch likelihood/derivatives (spectral)\n");
++    }
++}
++
+ bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result) {
++    if (iqtreeCudaThetaSelected()) {
++        return false;
++    }
+     if (!iqtreeCudaSelected() || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
+         return false;
+     }
+--- a/native/iqtree/gpu_bridge.h
++++ b/native/iqtree/gpu_bridge.h
+@@ -9,3 +9,6 @@
+ bool iqtreeCudaSelected();
+ void iqtreeCudaInvalidate();
+ bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result);
++
++bool iqtreeCudaThetaSelected();
++void iqtreeCudaRecordTheta();

@@ -1,0 +1,3142 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a8cade3..7d8cf51 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -79,6 +79,20 @@ set(CMAKE_LEGACY_CYGWIN_WIN32 0)
+ set(GCC_MIN_VERSION "9") # minimum GCC version that is tested in CI
+ 
+ project(iqtree)
++
++option(USE_CUDA "Enable the experimental FP64 CUDA branch likelihood backend" OFF)
++if (USE_CUDA)
++    if (CMAKE_VERSION VERSION_LESS 3.18)
++        message(FATAL_ERROR "USE_CUDA requires CMake 3.18 or newer")
++    endif()
++    cmake_policy(SET CMP0104 NEW)
++    if (NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
++        set(CMAKE_CUDA_ARCHITECTURES 80)
++    endif()
++    enable_language(CUDA)
++    find_package(CUDAToolkit 11.0 REQUIRED)
++endif()
++
+ add_definitions(-DIQ_TREE)
+ 
+ # Require position independent code for IQ-TREE to be used as a library 
+@@ -1300,3 +1314,11 @@ endif()
+ include (CPack)
+ 
+ #add_custom_target(dist COMMAND ${CMAKE_MAKE_PROGRAM} package_source)
++
++if (USE_CUDA)
++    foreach(target kernelsse kernelavx kernelfma kernelavx512)
++        if (TARGET ${target})
++            target_compile_definitions(${target} PRIVATE IQTREE_CUDA_THETA)
++        endif()
++    endforeach()
++endif()
+diff --git a/tree/CMakeLists.txt b/tree/CMakeLists.txt
+index b120155..a19988c 100644
+--- a/tree/CMakeLists.txt
++++ b/tree/CMakeLists.txt
+@@ -59,3 +59,14 @@ phylohmm.h
+ )
+ 
+ target_link_libraries(tree pll model alignment)
++
++if (USE_CUDA)
++    add_library(iqgpu_likelihood STATIC gpu/cuda_likelihood.cu)
++    set_target_properties(iqgpu_likelihood PROPERTIES CUDA_STANDARD 14 CUDA_STANDARD_REQUIRED ON)
++    target_link_libraries(iqgpu_likelihood PUBLIC CUDA::cudart)
++    target_sources(tree PRIVATE gpu/gpu_bridge.cpp)
++    set_property(SOURCE phylotreesse.cpp phylokernelsse.cpp phylokernelfma.cpp phylokernelavx512.cpp
++                 APPEND PROPERTY COMPILE_DEFINITIONS IQTREE_CUDA_THETA)
++    target_link_libraries(tree iqgpu_likelihood)
++    set_property(SOURCE phylotreesse.cpp phylotree.cpp APPEND PROPERTY COMPILE_DEFINITIONS IQTREE_USE_CUDA)
++endif()
+diff --git a/tree/gpu/cuda_likelihood.cu b/tree/gpu/cuda_likelihood.cu
+new file mode 100644
+index 0000000..a192730
+--- /dev/null
++++ b/tree/gpu/cuda_likelihood.cu
+@@ -0,0 +1,1572 @@
++#include "likelihood_api.h"
++
++#include <cub/block/block_reduce.cuh>
++#include <cuda_runtime.h>
++#include <math_constants.h>
++
++#include <atomic>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <cstdlib>
++#include <memory>
++#include <limits>
++#include <stdexcept>
++#include <string>
++#include <type_traits>
++#include <vector>
++
++namespace {
++
++constexpr int block_size = 64;
++constexpr double scale_threshold = 1e-100;
++thread_local std::string last_error;
++
++void check(cudaError_t status, const char *operation) {
++    if (status != cudaSuccess) {
++        throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
++    }
++}
++
++template<class T>
++class DeviceBuffer {
++public:
++    DeviceBuffer() = default;
++    DeviceBuffer(const DeviceBuffer &) = delete;
++    DeviceBuffer &operator=(const DeviceBuffer &) = delete;
++    ~DeviceBuffer() { cudaFree(data_); }
++
++    void allocate(std::size_t count) {
++        if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
++            throw std::length_error("Device buffer size exceeds address space");
++        }
++        T *new_data = nullptr;
++        if (count) {
++            check(cudaMalloc(&new_data, count * sizeof(T)), "cudaMalloc");
++        }
++        cudaFree(data_);
++        data_ = new_data;
++        count_ = count;
++    }
++
++    void upload(const T *source, cudaStream_t stream) {
++        if (count_) {
++            check(cudaMemcpyAsync(data_, source, count_ * sizeof(T), cudaMemcpyHostToDevice, stream),
++                  "upload");
++        }
++    }
++
++    void upload_slice(std::size_t offset, std::size_t count, const T *source, cudaStream_t stream) {
++        if (offset > count_ || count > count_ - offset) {
++            throw std::out_of_range("Device buffer slice");
++        }
++        check(cudaMemcpyAsync(data_ + offset, source, count * sizeof(T), cudaMemcpyHostToDevice, stream),
++              "upload matrix");
++    }
++
++    void download_async(T *target, cudaStream_t stream) {
++        check(cudaMemcpyAsync(target, data_, count_ * sizeof(T), cudaMemcpyDeviceToHost, stream),
++              "download partial likelihood result");
++    }
++
++    T *get() const { return data_; }
++
++private:
++    T *data_ = nullptr;
++    std::size_t count_ = 0;
++};
++
++class DeviceStream {
++public:
++    DeviceStream() { check(cudaStreamCreateWithFlags(&value, cudaStreamNonBlocking), "create stream"); }
++    ~DeviceStream() { cudaStreamDestroy(value); }
++    DeviceStream(const DeviceStream &) = delete;
++    DeviceStream &operator=(const DeviceStream &) = delete;
++    cudaStream_t value = nullptr;
++};
++
++struct Sum {
++    __host__ __device__ IqGpuResult operator()(const IqGpuResult &a, const IqGpuResult &b) const {
++        return {a.log_likelihood + b.log_likelihood, a.first + b.first, a.second + b.second};
++    }
++};
++
++struct DeviceInput {
++    int categories;
++    int patterns;
++    int operation_count;
++    const IqGpuOperation *operations;
++    const void *tips;
++    const double *weights;
++    const double *frequencies;
++    const double *category_weights;
++    const double *matrices;
++    const double *first;
++    const double *second;
++    double *partials;
++    double *cached_left;
++    double *cached_right;
++    double *cached_scale;
++    bool reuse_root_sides;
++    double *site_log_likelihoods;
++    IqGpuResult *blocks;
++    const double *dna_tip_pairs;
++    const double *dna_tip_pair_scales;
++};
++
++template<int states>
++__device__ const double *matrix(const DeviceInput &in, int matrix_index, int category) {
++    return in.matrices + (std::size_t(matrix_index) * in.categories + category) * states * states;
++}
++
++template<int states>
++__device__ double *partial(const DeviceInput &in, int slot, int state, int pattern) {
++    return in.partials + (std::size_t(slot) * states + state) * in.patterns + pattern;
++}
++
++template<int states>
++__device__ std::uint64_t tip_mask(const DeviceInput &in, int child, int pattern) {
++    using WideMask = typename std::conditional<states == 20, std::uint32_t, std::uint64_t>::type;
++    using Mask = typename std::conditional<states == 4, std::uint8_t, WideMask>::type;
++    return static_cast<const Mask *>(in.tips)[std::size_t(-1 - child) * in.patterns + pattern];
++}
++
++template<int states>
++__device__ double transform(const DeviceInput &in, int child, const double *row, int pattern) {
++    if (child < 0) {
++        auto mask = tip_mask<states>(in, child, pattern);
++        double value = 0.0;
++        while (mask) {
++            const int state = __ffsll(mask) - 1;
++            value += row[state];
++            mask &= mask - 1;
++        }
++        return value;
++    }
++    double value = 0.0;
++    #pragma unroll
++    for (int state = 0; state < states; ++state) {
++        value = fma(row[state], *partial<states>(in, child, state, pattern), value);
++    }
++    return value;
++}
++
++template<int states>
++struct LoadedChild {
++    std::uint64_t mask;
++    bool is_tip;
++    int singleton;
++    double values[states];
++
++    __device__ LoadedChild(const DeviceInput &in, int child, int pattern) : is_tip(child < 0) {
++        mask = is_tip ? tip_mask<states>(in, child, pattern) : 0;
++        singleton = (mask && (mask & (mask - 1)) == 0) ? __ffs(static_cast<int>(mask)) - 1 : -1;
++        if (child >= 0) {
++            #pragma unroll
++            for (int state = 0; state < states; ++state) {
++                values[state] = *partial<states>(in, child, state, pattern);
++            }
++        }
++    }
++
++    __device__ double dot(const double *row) const {
++        double value = 0.0;
++        if (is_tip) {
++            if (singleton >= 0) {
++                return row[singleton];
++            }
++            auto bits = mask;
++            while (bits) {
++                value += row[__ffs(static_cast<int>(bits)) - 1];
++                bits &= bits - 1;
++            }
++        } else {
++            #pragma unroll
++            for (int state = 0; state < states; ++state) {
++                value = fma(row[state], values[state], value);
++            }
++        }
++        return value;
++    }
++
++    __device__ void transform_rows(const double *matrix, double *output) const {
++        if (is_tip && singleton >= 0) {
++            #pragma unroll
++            for (int i = 0; i < states; ++i) {
++                output[i] = matrix[i * states + singleton];
++            }
++        } else if (is_tip) {
++            #pragma unroll
++            for (int i = 0; i < states; ++i) {
++                double value = 0.0;
++                auto bits = mask;
++                while (bits) {
++                    value += matrix[i * states + __ffs(static_cast<int>(bits)) - 1];
++                    bits &= bits - 1;
++                }
++                output[i] = value;
++            }
++        } else {
++            #pragma unroll
++            for (int i = 0; i < states; ++i) {
++                double total = 0.0;
++                #pragma unroll
++                for (int j = 0; j < states; ++j) {
++                    total = fma(matrix[i * states + j], values[j], total);
++                }
++                output[i] = total;
++            }
++        }
++    }
++};
++
++__global__ void prepare_dna_tip_pairs(DeviceInput in, double *table, double *scales) {
++    const auto combination = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (combination >= std::size_t(in.operation_count - 1) * in.categories * 16) {
++        return;
++    }
++    const int step = combination / (std::size_t(in.categories) * 16);
++    const auto &op = in.operations[step];
++    if (op.left >= 0 || op.right >= 0) {
++        return;
++    }
++    const int category = (combination / 16) % in.categories;
++    const int left_state = (combination / 4) % 4;
++    const int right_state = combination % 4;
++    const auto *left = matrix<4>(in, op.left_matrix, category);
++    const auto *right = matrix<4>(in, op.right_matrix, category);
++    double values[4];
++    double maximum = 0.0;
++    #pragma unroll
++    for (int state = 0; state < 4; ++state) {
++        values[state] = left[state * 4 + left_state] * right[state * 4 + right_state];
++        maximum = fmax(values[state], maximum);
++    }
++    const bool normalize = maximum > 0.0 && maximum < scale_threshold;
++    #pragma unroll
++    for (int state = 0; state < 4; ++state) {
++        table[combination * 4 + state] = normalize ? values[state] / maximum : values[state];
++    }
++    scales[combination] = normalize ? log(maximum) : 0.0;
++}
++
++template<int states>
++__device__ double prune(const DeviceInput &in, const IqGpuOperation &op, int step, int category, int pattern) {
++    if (states == 4 && in.dna_tip_pairs && op.left < 0 && op.right < 0) {
++        const unsigned left = tip_mask<states>(in, op.left, pattern);
++        const unsigned right = tip_mask<states>(in, op.right, pattern);
++        if (left && right && (left & (left - 1)) == 0 && (right & (right - 1)) == 0) {
++            const auto combination = (std::size_t(step) * in.categories + category) * 16
++                + (__ffs(left) - 1) * 4 + __ffs(right) - 1;
++            const auto *cached = in.dna_tip_pairs + combination * 4;
++            #pragma unroll
++            for (int state = 0; state < states; ++state) {
++                *partial<states>(in, op.destination, state, pattern) = cached[state];
++            }
++            return in.dna_tip_pair_scales[combination];
++        }
++    }
++    const double *left = matrix<states>(in, op.left_matrix, category);
++    const double *right = matrix<states>(in, op.right_matrix, category);
++    double maximum = 0.0;
++    if (states == 4) {
++        const LoadedChild<states> left_data(in, op.left, pattern);
++        const LoadedChild<states> right_data(in, op.right, pattern);
++        double left_values[states], right_values[states];
++        left_data.transform_rows(left, left_values);
++        right_data.transform_rows(right, right_values);
++        #pragma unroll
++        for (int state = 0; state < states; ++state) {
++            const double value = left_values[state] * right_values[state];
++            *partial<states>(in, op.destination, state, pattern) = value;
++            maximum = fmax(value, maximum);
++        }
++    } else if (states == 20) {
++        const LoadedChild<states> left_data(in, op.left, pattern);
++        const LoadedChild<states> right_data(in, op.right, pattern);
++        #pragma unroll
++        for (int state = 0; state < states; ++state) {
++            const double value = left_data.dot(left + state * states)
++                               * right_data.dot(right + state * states);
++            *partial<states>(in, op.destination, state, pattern) = value;
++            maximum = fmax(value, maximum);
++        }
++    } else {
++        for (int state = 0; state < states; ++state) {
++            const double value = transform<states>(in, op.left, left + state * states, pattern)
++                               * transform<states>(in, op.right, right + state * states, pattern);
++            *partial<states>(in, op.destination, state, pattern) = value;
++            maximum = fmax(value, maximum);
++        }
++    }
++    if (maximum > 0.0 && maximum < scale_threshold) {
++        for (int state = 0; state < states; ++state) {
++            *partial<states>(in, op.destination, state, pattern) /= maximum;
++        }
++        return log(maximum);
++    }
++    return 0.0;
++}
++
++struct CategoryValue {
++    IqGpuResult value;
++    double log_scale;
++};
++
++template<int states, bool derivatives>
++__device__ CategoryValue evaluate_category(const DeviceInput &in, int pattern, int category) {
++    const auto &root = in.operations[in.operation_count - 1];
++    double log_scale = 0.0;
++    const auto scale_index = std::size_t(category) * in.patterns + pattern;
++    const auto cache_start = std::size_t(category) * states * in.patterns + pattern;
++    if (derivatives && in.reuse_root_sides) {
++        log_scale = in.cached_scale[scale_index];
++    } else {
++        for (int step = 0; step < in.operation_count - 1; ++step) {
++            log_scale += prune<states>(in, in.operations[step], step, category, pattern);
++        }
++        if (derivatives) {
++            in.cached_scale[scale_index] = log_scale;
++        }
++    }
++
++    const double *left = matrix<states>(in, root.left_matrix, category);
++    const double *right = matrix<states>(in, root.right_matrix, category);
++    IqGpuResult unscaled{};
++    for (int state = 0; state < states; ++state) {
++        const auto cache_index = cache_start + std::size_t(state) * in.patterns;
++        double left_value;
++        if (derivatives && in.reuse_root_sides) {
++            left_value = in.cached_left[cache_index];
++        } else {
++            left_value = in.frequencies[state]
++                       * transform<states>(in, root.left, left + state * states, pattern);
++            if (derivatives) {
++                in.cached_left[cache_index] = left_value;
++                if (root.right >= 0) {
++                    in.cached_right[cache_index] = *partial<states>(in, root.right, state, pattern);
++                }
++            }
++        }
++        double value;
++        double d1 = 0.0, d2 = 0.0;
++        if (derivatives && in.reuse_root_sides && root.right >= 0) {
++            const int row = (category * states + state) * states;
++            value = 0.0;
++            #pragma unroll
++            for (int entry = 0; entry < states; ++entry) {
++                const double rhs = in.cached_right[cache_start + std::size_t(entry) * in.patterns];
++                value = fma(right[state * states + entry], rhs, value);
++                d1 = fma(in.first[row + entry], rhs, d1);
++                d2 = fma(in.second[row + entry], rhs, d2);
++            }
++        } else {
++            value = transform<states>(in, root.right, right + state * states, pattern);
++            if (derivatives) {
++                const int row = (category * states + state) * states;
++                d1 = transform<states>(in, root.right, in.first + row, pattern);
++                d2 = transform<states>(in, root.right, in.second + row, pattern);
++            }
++        }
++        unscaled.log_likelihood = fma(left_value, value, unscaled.log_likelihood);
++        if (derivatives) {
++            unscaled.first = fma(left_value, d1, unscaled.first);
++            unscaled.second = fma(left_value, d2, unscaled.second);
++        }
++    }
++    return {unscaled, log_scale};
++}
++
++template<int states, bool derivatives>
++__device__ IqGpuResult evaluate_pattern(const DeviceInput &in, int pattern) {
++    IqGpuResult sum{};
++    double reference_scale = -CUDART_INF;
++    for (int category = 0; category < in.categories; ++category) {
++        const auto value = evaluate_category<states, derivatives>(in, pattern, category);
++        const auto &unscaled = value.value;
++        const double log_scale = value.log_scale;
++        if ((unscaled.log_likelihood == 0.0 && unscaled.first == 0.0 && unscaled.second == 0.0)
++            || in.category_weights[category] == 0.0) {
++            continue;
++        }
++        const double next_scale = fmax(reference_scale, log_scale);
++        const double previous_weight = exp(reference_scale - next_scale);
++        const double weight = in.category_weights[category] * exp(log_scale - next_scale);
++        sum.log_likelihood = fma(weight, unscaled.log_likelihood, previous_weight * sum.log_likelihood);
++        sum.first = fma(weight, unscaled.first, previous_weight * sum.first);
++        sum.second = fma(weight, unscaled.second, previous_weight * sum.second);
++        reference_scale = next_scale;
++    }
++    if (!(sum.log_likelihood > 0.0)) {
++        return {CUDART_NAN, CUDART_NAN, CUDART_NAN};
++    }
++    const double d_log = sum.first / sum.log_likelihood;
++    return {reference_scale + log(sum.log_likelihood), d_log,
++            sum.second / sum.log_likelihood - d_log * d_log};
++}
++
++template<int states, bool derivatives>
++__global__ void score_kernel(DeviceInput in) {
++    const int pattern = blockIdx.x * blockDim.x + threadIdx.x;
++    IqGpuResult value{};
++    if (pattern < in.patterns) {
++        value = evaluate_pattern<states, derivatives>(in, pattern);
++        if (in.site_log_likelihoods) {
++            in.site_log_likelihoods[pattern] = value.log_likelihood;
++        }
++        const double weight = in.weights[pattern];
++        value.log_likelihood *= weight;
++        value.first *= weight;
++        value.second *= weight;
++    }
++    using Reduction = cub::BlockReduce<IqGpuResult, block_size>;
++    __shared__ typename Reduction::TempStorage scratch;
++    const auto total = Reduction(scratch).Reduce(value, Sum{});
++    if (threadIdx.x == 0) {
++        in.blocks[blockIdx.x] = total;
++    }
++}
++
++
++struct CategoryScore {
++    double partial;
++    double log_scale;
++};
++
++template<int states>
++__global__ void score_categories(DeviceInput in, std::size_t slice, CategoryScore *category_scores) {
++    const int pattern = blockIdx.x * blockDim.x + threadIdx.x;
++    const int category = blockIdx.y;
++    if (pattern >= in.patterns) {
++        return;
++    }
++    in.partials += std::size_t(category) * slice;
++    const auto value = evaluate_category<states, false>(in, pattern, category);
++    category_scores[std::size_t(category) * in.patterns + pattern] =
++        {value.value.log_likelihood, value.log_scale};
++}
++
++__global__ void integrate_categories(DeviceInput in, const CategoryScore *category_scores) {
++    const int pattern = blockIdx.x * blockDim.x + threadIdx.x;
++    double answer = 0.0;
++    if (pattern < in.patterns) {
++        double maximum_scale = -CUDART_INF;
++        double sum = 0.0;
++        for (int category = 0; category < in.categories; ++category) {
++            const auto &value = category_scores[std::size_t(category) * in.patterns + pattern];
++            if (value.partial == 0.0 || in.category_weights[category] == 0.0) {
++                continue;
++            }
++            const double next = fmax(maximum_scale, value.log_scale);
++            const double weight = in.category_weights[category] * exp(value.log_scale - next);
++            sum = fma(weight, value.partial, sum * exp(maximum_scale - next));
++            maximum_scale = next;
++        }
++        const double logl = sum > 0.0 ? maximum_scale + log(sum) : CUDART_NAN;
++        if (in.site_log_likelihoods) {
++            in.site_log_likelihoods[pattern] = logl;
++        }
++        answer = in.weights[pattern] * logl;
++    }
++    using Reduction = cub::BlockReduce<double, block_size>;
++    __shared__ typename Reduction::TempStorage scratch;
++    const auto total = Reduction(scratch).Sum(answer);
++    if (threadIdx.x == 0) {
++        in.blocks[blockIdx.x] = {total, 0.0, 0.0};
++    }
++}
++
++template<int states>
++void launch_parallel(DeviceInput in, int blocks, std::size_t slice,
++                     CategoryScore *category_scores, cudaStream_t stream) {
++    const dim3 grid(blocks, in.categories);
++    score_categories<states><<<grid, block_size, 0, stream>>>(in, slice, category_scores);
++    check(cudaGetLastError(), "launch rate category pruning");
++    integrate_categories<<<blocks, block_size, 0, stream>>>(in, category_scores);
++    check(cudaGetLastError(), "launch rate category reduction");
++}
++
++template<int states>
++void launch(const DeviceInput &in, int blocks, bool derivatives, cudaStream_t stream) {
++    if (derivatives) {
++        score_kernel<states, true><<<blocks, block_size, 0, stream>>>(in);
++    } else {
++        score_kernel<states, false><<<blocks, block_size, 0, stream>>>(in);
++    }
++    check(cudaGetLastError(), "launch likelihood kernel");
++}
++
++struct Context {
++    int states;
++    int patterns;
++    int block_count;
++    int focal_matrix;
++    int allocated_slots;
++    DeviceStream stream;
++    DeviceInput in{};
++    DeviceBuffer<IqGpuOperation> operations;
++    DeviceBuffer<std::uint8_t> dna_tips;
++    DeviceBuffer<std::uint32_t> protein_tips;
++    DeviceBuffer<std::uint64_t> codon_tips;
++    DeviceBuffer<double> weights, frequencies, cat_weights, matrices, first, second, partials, site_lh;
++    DeviceBuffer<double> cached_left, cached_right, cached_scale;
++    DeviceBuffer<IqGpuResult> blocks;
++    DeviceBuffer<CategoryScore> category_scores;
++    DeviceBuffer<double> category_scratch, dna_tip_pairs, dna_tip_pair_scales;
++    std::vector<IqGpuResult> totals;
++    int parallel_slots = 0;
++    bool has_matrices = false;
++    bool has_derivatives = false;
++    bool sides_cached = false;
++    bool dna_tip_pairs_current = false;
++
++    Context(int state_count, int categories, int patterns_, int tip_count, int slot_count,
++            int matrix_count, const IqGpuOperation *ops, int op_count, const std::uint64_t *tip_masks,
++            const double *pattern_weights, const double *pi, const double *mix)
++        : states(state_count), patterns(patterns_), block_count((patterns - 1) / block_size + 1),
++          allocated_slots(slot_count) {
++        if ((states != 4 && states != 20 && states != 61) || categories < 1 || patterns < 1
++            || tip_count < 2 || slot_count < 0 || matrix_count < 2 || op_count < 1) {
++            throw std::invalid_argument("Invalid likelihood dimensions");
++        }
++        focal_matrix = ops[op_count - 1].right_matrix;
++        operations.allocate(op_count);
++        const auto tip_size = std::size_t(tip_count) * patterns;
++        weights.allocate(patterns);
++        frequencies.allocate(states);
++        cat_weights.allocate(categories);
++        matrices.allocate(std::size_t(matrix_count) * categories * states * states);
++        partials.allocate(std::size_t(slot_count) * states * patterns);
++        blocks.allocate(block_count);
++        totals.resize(block_count);
++        operations.upload(ops, stream.value);
++        std::vector<std::uint8_t> compact_dna;
++        std::vector<std::uint32_t> compact_protein;
++        const void *device_tips;
++        if (states == 4) {
++            compact_dna.assign(tip_masks, tip_masks + tip_size);
++            dna_tips.allocate(tip_size);
++            dna_tips.upload(compact_dna.data(), stream.value);
++            device_tips = dna_tips.get();
++        } else if (states == 20) {
++            compact_protein.assign(tip_masks, tip_masks + tip_size);
++            protein_tips.allocate(tip_size);
++            protein_tips.upload(compact_protein.data(), stream.value);
++            device_tips = protein_tips.get();
++        } else {
++            codon_tips.allocate(tip_size);
++            codon_tips.upload(tip_masks, stream.value);
++            device_tips = codon_tips.get();
++        }
++        weights.upload(pattern_weights, stream.value);
++        frequencies.upload(pi, stream.value);
++        cat_weights.upload(mix, stream.value);
++        check(cudaStreamSynchronize(stream.value), "finish likelihood setup");
++        in = {categories, patterns, op_count, operations.get(), device_tips, weights.get(),
++              frequencies.get(), cat_weights.get(), matrices.get(), nullptr, nullptr,
++              partials.get(), nullptr, nullptr, nullptr, false, nullptr, blocks.get(), nullptr, nullptr};
++    }
++
++    void set_plan(int slots, const IqGpuOperation *ops, int operation_count) {
++        if (slots < 0 || operation_count != in.operation_count || !ops) {
++            throw std::invalid_argument("Incompatible replacement tree plan");
++        }
++        has_matrices = false;
++        sides_cached = false;
++        dna_tip_pairs_current = false;
++        if (slots > allocated_slots) {
++            partials.allocate(std::size_t(slots) * states * patterns);
++            in.partials = partials.get();
++            allocated_slots = slots;
++        }
++        operations.upload(ops, stream.value);
++        check(cudaStreamSynchronize(stream.value), "finish tree plan upload");
++        focal_matrix = ops[operation_count - 1].right_matrix;
++    }
++
++    void score(const double *d1, const double *d2, IqGpuResult &out, double *site) {
++        if (!has_matrices || (d1 == nullptr) != (d2 == nullptr)) {
++            throw std::invalid_argument("Likelihood matrices or derivative pair missing");
++        }
++        const bool derivatives = d1 != nullptr;
++        if (states == 4 && in.operation_count > 1 && !dna_tip_pairs_current) {
++            const auto combinations = std::size_t(in.operation_count - 1) * in.categories * 16;
++            if (!dna_tip_pairs.get()) {
++                dna_tip_pair_scales.allocate(combinations);
++                dna_tip_pairs.allocate(combinations * 4);
++                in.dna_tip_pair_scales = dna_tip_pair_scales.get();
++                in.dna_tip_pairs = dna_tip_pairs.get();
++            }
++            prepare_dna_tip_pairs<<<(combinations + 127) / 128, 128, 0, stream.value>>>(
++                in, dna_tip_pairs.get(), dna_tip_pair_scales.get());
++            check(cudaGetLastError(), "prepare DNA tip-pair likelihoods");
++            dna_tip_pairs_current = true;
++        }
++        if (derivatives && !has_derivatives) {
++            const auto count = std::size_t(in.categories) * states * states;
++            first.allocate(count);
++            second.allocate(count);
++            const auto cache_count = std::size_t(in.categories) * states * patterns;
++            cached_left.allocate(cache_count);
++            cached_right.allocate(cache_count);
++            cached_scale.allocate(std::size_t(in.categories) * patterns);
++            in.cached_left = cached_left.get();
++            in.cached_right = cached_right.get();
++            in.cached_scale = cached_scale.get();
++            has_derivatives = true;
++        }
++        if (derivatives) {
++            first.upload(d1, stream.value);
++            second.upload(d2, stream.value);
++            in.first = first.get();
++            in.second = second.get();
++        }
++        if (site && !site_lh.get()) {
++            site_lh.allocate(patterns);
++        }
++        in.site_log_likelihoods = site ? site_lh.get() : nullptr;
++        in.reuse_root_sides = sides_cached;
++        if (!derivatives && states != 61 && in.categories > 1 && allocated_slots > 0
++            && std::getenv("IQGPU_PARALLEL_CATEGORIES")) {
++            if (!category_scores.get()) {
++                category_scores.allocate(std::size_t(in.categories) * patterns);
++            }
++            const auto slice = std::size_t(allocated_slots) * states * patterns;
++            if (parallel_slots < allocated_slots) {
++                category_scratch.allocate(slice * in.categories);
++                parallel_slots = allocated_slots;
++            }
++            auto parallel_input = in;
++            parallel_input.partials = category_scratch.get();
++            if (states == 4) {
++                launch_parallel<4>(parallel_input, block_count, slice, category_scores.get(), stream.value);
++            } else {
++                launch_parallel<20>(parallel_input, block_count, slice, category_scores.get(), stream.value);
++            }
++        } else {
++            switch (states) {
++            case 4: launch<4>(in, block_count, derivatives, stream.value); break;
++            case 20: launch<20>(in, block_count, derivatives, stream.value); break;
++            case 61: launch<61>(in, block_count, derivatives, stream.value); break;
++            }
++        }
++        blocks.download_async(totals.data(), stream.value);
++        if (site) {
++            site_lh.download_async(site, stream.value);
++        }
++        check(cudaStreamSynchronize(stream.value), "finish likelihood kernel");
++        long double likelihood = 0.0L, derivative1 = 0.0L, derivative2 = 0.0L;
++        for (const auto &value : totals) {
++            likelihood += value.log_likelihood;
++            derivative1 += value.first;
++            derivative2 += value.second;
++        }
++        if (!std::isfinite(likelihood) || !std::isfinite(derivative1) || !std::isfinite(derivative2)) {
++            throw std::runtime_error("The likelihood or derivative is nonfinite");
++        }
++        out = {double(likelihood), double(derivative1), double(derivative2)};
++        if (derivatives) {
++            sides_cached = true;
++        }
++    }
++};
++
++}  // namespace
++
++int iqgpu_available() {
++    int devices = 0;
++    const auto status = cudaGetDeviceCount(&devices);
++    if (status != cudaSuccess) {
++        last_error = cudaGetErrorString(status);
++        return 0;
++    }
++    if (devices == 0) {
++        last_error = "no visible CUDA device";
++    }
++    return devices > 0;
++}
++
++void *iqgpu_create(int states, int categories, int patterns, int tips, int slots, int matrices,
++                   const IqGpuOperation *operations, int operation_count,
++                   const std::uint64_t *tip_masks, const double *pattern_weights,
++                   const double *frequencies, const double *category_weights) {
++    try {
++        return new Context(states, categories, patterns, tips, slots, matrices, operations,
++                           operation_count, tip_masks, pattern_weights, frequencies, category_weights);
++    } catch (const std::exception &error) {
++        last_error = error.what();
++        return nullptr;
++    }
++}
++
++int iqgpu_set_plan(void *handle, int slots, const IqGpuOperation *operations, int operation_count) {
++    try {
++        static_cast<Context *>(handle)->set_plan(slots, operations, operation_count);
++        return 0;
++    } catch (const std::exception &error) {
++        last_error = error.what();
++        return -1;
++    }
++}
++
++int iqgpu_set_model_priors(void *handle, const double *frequencies, const double *category_weights) {
++    if (!handle || !frequencies || !category_weights) {
++        last_error = "Likelihood priors are missing";
++        return -1;
++    }
++    auto &context = *static_cast<Context *>(handle);
++    // The cached left side already includes the stationary frequencies.
++    context.sides_cached = false;
++    try {
++        context.frequencies.upload(frequencies, context.stream.value);
++        context.cat_weights.upload(category_weights, context.stream.value);
++        check(cudaStreamSynchronize(context.stream.value), "finish likelihood prior upload");
++        return 0;
++    } catch (const std::exception &error) {
++        cudaStreamSynchronize(context.stream.value);
++        context.has_matrices = false;
++        last_error = error.what();
++        return -1;
++    }
++}
++
++int iqgpu_set_matrices(void *handle, const double *matrices) {
++    try {
++        auto &context = *static_cast<Context *>(handle);
++        context.has_matrices = false;
++        context.sides_cached = false;
++        context.dna_tip_pairs_current = false;
++        context.matrices.upload(matrices, context.stream.value);
++        check(cudaStreamSynchronize(context.stream.value), "finish matrix upload");
++        context.has_matrices = true;
++        return 0;
++    } catch (const std::exception &error) {
++        last_error = error.what();
++        return -1;
++    }
++}
++
++
++int iqgpu_set_matrix(void *handle, int index, const double *matrix) {
++    try {
++        auto &context = *static_cast<Context *>(handle);
++        if (!context.has_matrices || index < 0) {
++            throw std::invalid_argument("No matrix storage for edge update");
++        }
++        const auto count = std::size_t(context.in.categories) * context.states * context.states;
++        if (index != context.focal_matrix) {
++            context.sides_cached = false;
++            context.dna_tip_pairs_current = false;
++        }
++        context.matrices.upload_slice(index * count, count, matrix, context.stream.value);
++        check(cudaStreamSynchronize(context.stream.value), "finish focal matrix upload");
++        return 0;
++    } catch (const std::exception &error) {
++        last_error = error.what();
++        return -1;
++    }
++}
++
++int iqgpu_score(void *handle, const double *first, const double *second,
++                IqGpuResult *result, double *site_log_likelihoods) {
++    try {
++        static_cast<Context *>(handle)->score(first, second, *result, site_log_likelihoods);
++        return 0;
++    } catch (const std::exception &error) {
++        last_error = error.what();
++        return -1;
++    }
++}
++
++
++namespace {
++
++__device__ double theta_multiply_add(double a, double b, double c, bool fused) {
++    return fused ? __fma_rn(a, b, c) : __dadd_rn(__dmul_rn(a, b), c);
++}
++
++__device__ double theta_dot(const double *coefficient, const double *theta, int width,
++                            int terms, bool fused) {
++    double even = __dmul_rn(coefficient[0], theta[0]);
++    double odd = __dmul_rn(coefficient[1], theta[width]);
++    for (int i = 2; i < terms; i += 2) {
++        even = theta_multiply_add(coefficient[i], theta[std::size_t(i) * width], even, fused);
++        odd = theta_multiply_add(coefficient[i + 1], theta[std::size_t(i + 1) * width], odd, fused);
++    }
++    return __dadd_rn(even, odd);
++}
++
++__global__ void theta_sites_kernel(const double *theta, const double *coefficients, const double *invariant,
++                                   int patterns, int width, int terms, bool fused, double *first, double *curvature) {
++    const int pattern = blockIdx.x * blockDim.x + threadIdx.x;
++    if (pattern >= patterns) {
++        return;
++    }
++    const int lane = pattern % width;
++    const auto *site = theta + std::size_t(pattern - lane) * terms + lane;
++    const double likelihood = theta_dot(coefficients, site, width, terms, fused);
++    const double df = theta_dot(coefficients + terms, site, width, terms, fused);
++    const double ddf = theta_dot(coefficients + 2 * terms, site, width, terms, fused);
++    const double inverse = __ddiv_rn(1.0, __dadd_rn(fabs(likelihood), invariant[pattern]));
++    const double gradient = __dmul_rn(df, inverse);
++    first[pattern] = gradient;
++    curvature[pattern] = theta_multiply_add(-gradient, gradient, __dmul_rn(ddf, inverse), fused);
++}
++
++// Follow IQ-TREE 3 dotProductVec: four accumulators, then two rounded pair sums.
++__global__ void theta_likelihood_kernel(const double *theta, const double *coefficients, int patterns,
++                                        int width, int terms, bool fused, double *output) {
++    const int pattern = blockIdx.x * blockDim.x + threadIdx.x;
++    if (pattern >= patterns) {
++        return;
++    }
++    const int lane = pattern % width;
++    const auto *site = theta + std::size_t(pattern - lane) * terms + lane;
++    double sum[4];
++    #pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        sum[i] = __dmul_rn(coefficients[i], site[i * width]);
++    }
++    for (int term = 4; term < terms; term += 4) {
++        #pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            sum[i] = theta_multiply_add(coefficients[term + i], site[(term + i) * width], sum[i], fused);
++        }
++    }
++    output[pattern] = __dadd_rn(__dadd_rn(sum[0], sum[1]), __dadd_rn(sum[2], sum[3]));
++}
++
++struct SpectralTransferCounters {
++    std::atomic<unsigned long long> theta_uploaded{0};
++    std::atomic<unsigned long long> theta_reused{0};
++    std::atomic<unsigned long long> invariant_uploaded{0};
++    std::atomic<unsigned long long> invariant_reused{0};
++
++    ~SpectralTransferCounters() {
++        if (std::getenv("IQTREE_CUDA_TRACE")) {
++            std::fprintf(stderr, "IQTREE_THETA_RESIDENCY theta_uploaded=%llu theta_reused=%llu "
++                         "invariant_uploaded=%llu invariant_reused=%llu\n", theta_uploaded.load(),
++                         theta_reused.load(), invariant_uploaded.load(), invariant_reused.load());
++        }
++    }
++};
++
++SpectralTransferCounters &spectral_transfer_counters() {
++    static SpectralTransferCounters counters;
++    return counters;
++}
++
++struct ResidentSpectralArray {
++    DeviceBuffer<double> device;
++    std::vector<double> previous;
++    std::size_t capacity = 0;
++
++    bool upload(const double *values, std::size_t count, cudaStream_t stream, bool cache) {
++        if (cache && previous.size() == count
++            && std::memcmp(previous.data(), values, count * sizeof(double)) == 0) {
++            return false;
++        }
++        if (capacity < count) {
++            device.allocate(count);
++            capacity = count;
++        }
++        device.upload_slice(0, count, values, stream);
++        if (cache) {
++            previous.resize(count);
++            std::memcpy(previous.data(), values, count * sizeof(double));
++        }
++        return true;
++    }
++};
++
++struct ResidentSpectralOperands {
++    const double *host_theta = nullptr;
++    ResidentSpectralArray theta, invariant;
++};
++
++class PinnedSpectralArray {
++public:
++    PinnedSpectralArray() = default;
++    PinnedSpectralArray(const PinnedSpectralArray &) = delete;
++    PinnedSpectralArray &operator=(const PinnedSpectralArray &) = delete;
++    ~PinnedSpectralArray() {
++        if (data_) {
++            cudaFreeHost(data_);
++        }
++    }
++
++    void reserve(std::size_t count) {
++        if (count <= capacity_) {
++            return;
++        }
++        double *replacement = nullptr;
++        check(cudaMallocHost(&replacement, count * sizeof(double)), "allocate pinned spectral workspace");
++        if (data_) {
++            cudaFreeHost(data_);
++        }
++        data_ = replacement;
++        capacity_ = count;
++    }
++
++    double *get() const { return data_; }
++
++private:
++    double *data_ = nullptr;
++    std::size_t capacity_ = 0;
++};
++
++struct ThetaWorkspace {
++    DeviceStream stream;
++    DeviceBuffer<double> coefficients, results;
++    PinnedSpectralArray host_coefficients, host_results;
++    ResidentSpectralOperands operands[2];
++    int last_slot = 1;
++
++    ResidentSpectralOperands &select_operands(const double *theta, bool cache) {
++        if (!cache) {
++            return operands[0];
++        }
++        if (operands[0].host_theta == theta) {
++            last_slot = 0;
++        } else if (operands[1].host_theta == theta) {
++            last_slot = 1;
++        } else {
++            last_slot = 1 - last_slot;
++        }
++        operands[last_slot].host_theta = theta;
++        return operands[last_slot];
++    }
++
++    std::size_t coefficient_capacity = 0;
++    std::size_t pattern_capacity = 0;
++
++    void reserve(std::size_t patterns, std::size_t terms) {
++        if (3 * terms > coefficient_capacity) {
++            coefficients.allocate(3 * terms);
++            coefficient_capacity = 3 * terms;
++        }
++        if (patterns > pattern_capacity) {
++            results.allocate(2 * patterns);
++            pattern_capacity = patterns;
++        }
++    }
++};
++
++bool retain_spectral_operands() {
++    static const bool enabled = [] {
++        const char *value = std::getenv("IQTREE_CUDA_THETA_RESIDENCY");
++        return !value || std::strcmp(value, "1") == 0;
++    }();
++    return enabled;
++}
++
++thread_local std::unique_ptr<ThetaWorkspace> spectral_workspace;
++
++struct ThetaRootWorkspace {
++    DeviceStream stream;
++    DeviceBuffer<double> first, second, coefficients, category_likelihoods;
++    DeviceBuffer<int> states;
++    std::size_t partial_capacity = 0;
++    std::size_t result_capacity = 0;
++    std::size_t coefficient_capacity = 0;
++    std::size_t state_capacity = 0;
++
++    void reserve(std::size_t patterns, int categories, int model_states, int state_count) {
++        const auto results = patterns * categories;
++        const auto partials = results * model_states;
++        const auto coefficients_size = std::size_t(categories) * model_states * (state_count ? state_count : 1);
++        if (partials > partial_capacity) {
++            first.allocate(partials);
++            second.allocate(partials);
++            partial_capacity = partials;
++        }
++        if (results > result_capacity) {
++            category_likelihoods.allocate(results);
++            result_capacity = results;
++        }
++        if (coefficients_size > coefficient_capacity) {
++            coefficients.allocate(coefficients_size);
++            coefficient_capacity = coefficients_size;
++        }
++        if (state_count && patterns > state_capacity) {
++            states.allocate(patterns);
++            state_capacity = patterns;
++        }
++    }
++};
++
++thread_local std::unique_ptr<ThetaRootWorkspace> theta_root_workspace;
++
++template<bool leaf>
++__global__ void theta_root_categories_kernel(const double *first, const double *second,
++    const double *coefficients, const int *states, int patterns, int width, int categories, int model_states, bool fused, double *output) {
++    const int pattern = blockIdx.x * blockDim.x + threadIdx.x;
++    if (pattern >= patterns) {
++        return;
++    }
++    const int lane = pattern % width;
++    const std::size_t base = std::size_t(pattern - lane) * categories;
++    const double *a = first + base * model_states + lane;
++    const double *b = leaf ? nullptr : second + base * model_states + lane;
++    const int state = leaf ? states[pattern] : 0;
++    const double *values = coefficients + std::size_t(state) * categories * model_states;
++    for (int category = 0; category < categories; ++category) {
++        double products[4];
++        #pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const double product = __dmul_rn(values[i], a[i * width]);
++            products[i] = leaf ? product : __dmul_rn(product, b[i * width]);
++        }
++        double sum;
++        if (model_states == 4 && leaf && fused) {
++            // IQ-TREE's DNA leaf expression contracts the second term of each pair.
++            sum = __dadd_rn(__fma_rn(values[1], a[width], products[0]),
++                            __fma_rn(values[3], a[3 * width], products[2]));
++        } else {
++            const int full_groups = model_states - (model_states % 4);
++            for (int i = 4; i < full_groups; i += 4) {
++                #pragma unroll
++                for (int term = 0; term < 4; ++term) {
++                    const int entry = i + term;
++                    const auto a_value = a[entry * width];
++                    if (leaf) {
++                        products[term] = theta_multiply_add(values[entry], a_value, products[term], fused);
++                    } else {
++                        const auto first_product = __dmul_rn(values[entry], a_value);
++                        products[term] = theta_multiply_add(first_product, b[entry * width], products[term], fused);
++                    }
++                }
++            }
++            if (leaf && model_states != full_groups) {
++                products[0] = theta_multiply_add(values[full_groups], a[full_groups * width], products[0], fused);
++            }
++            sum = __dadd_rn(__dadd_rn(products[0], products[1]), __dadd_rn(products[2], products[3]));
++            if (!leaf && model_states != full_groups) {
++                const auto first_product = __dmul_rn(values[full_groups], a[full_groups * width]);
++                sum = theta_multiply_add(first_product, b[full_groups * width], sum, fused);
++            }
++        }
++        output[base + category * width + lane] = sum;
++        values += model_states;
++        a += model_states * width;
++        if (!leaf) {
++            b += model_states * width;
++        }
++    }
++}
++
++}  // namespace
++
++int iqgpu_theta_sites(const double *theta, const double *coefficients, const double *invariant,
++                      int patterns, int width, int terms, int fused, double *first, double *curvature) {
++    try {
++        if (!theta || !coefficients || !invariant || !first || !curvature || patterns <= 0
++            || (width != 1 && width != 2 && width != 4 && width != 8)
++            || patterns % width != 0 || terms < 4 || terms > 128 || terms % 4 != 0) {
++            throw std::invalid_argument("Invalid DNA spectral derivative dimensions");
++        }
++        if (!spectral_workspace) {
++            spectral_workspace.reset(new ThetaWorkspace);
++        }
++        auto &work = *spectral_workspace;
++        work.reserve(patterns, terms);
++        const auto stream = work.stream.value;
++        const bool keep_operands = retain_spectral_operands();
++        auto &operands = work.select_operands(theta, keep_operands);
++        const auto theta_size = std::size_t(patterns) * terms;
++        const bool uploaded_theta = operands.theta.upload(theta, theta_size, stream, keep_operands);
++        const bool uploaded_invariant = operands.invariant.upload(invariant, patterns, stream, keep_operands);
++        static const bool use_pinned = [] {
++            const char *value = std::getenv("IQTREE_CUDA_THETA_PINNED");
++            return !value || std::strcmp(value, "1") == 0;
++        }();
++        const auto coefficient_count = std::size_t(3) * terms;
++        const auto bytes = std::size_t(patterns) * sizeof(double);
++        if (use_pinned) {
++            work.host_coefficients.reserve(coefficient_count);
++            work.host_results.reserve(std::size_t(2) * patterns);
++            std::memcpy(work.host_coefficients.get(), coefficients, coefficient_count * sizeof(double));
++            coefficients = work.host_coefficients.get();
++        }
++        work.coefficients.upload_slice(0, coefficient_count, coefficients, stream);
++        const int threads = 128;
++        const int blocks = (patterns - 1) / threads + 1;
++        theta_sites_kernel<<<blocks, threads, 0, stream>>>(operands.theta.device.get(), work.coefficients.get(),
++            operands.invariant.device.get(), patterns, width, terms, fused != 0,
++            work.results.get(), work.results.get() + patterns);
++        check(cudaGetLastError(), "launch spectral derivative kernel");
++        if (use_pinned) {
++            check(cudaMemcpyAsync(work.host_results.get(), work.results.get(), 2 * bytes,
++                                  cudaMemcpyDeviceToHost, stream), "download packed spectral derivatives");
++        } else {
++            check(cudaMemcpyAsync(first, work.results.get(), bytes, cudaMemcpyDeviceToHost, stream),
++                  "download spectral gradient");
++            check(cudaMemcpyAsync(curvature, work.results.get() + patterns, bytes, cudaMemcpyDeviceToHost, stream),
++                  "download spectral curvature");
++        }
++        check(cudaStreamSynchronize(stream), "compute spectral derivatives");
++        if (use_pinned) {
++            std::memcpy(first, work.host_results.get(), bytes);
++            std::memcpy(curvature, work.host_results.get() + patterns, bytes);
++        }
++        static const bool trace = std::getenv("IQTREE_CUDA_TRACE") != nullptr;
++        if (trace) {
++            auto &counters = spectral_transfer_counters();
++            auto &theta_bytes = uploaded_theta ? counters.theta_uploaded : counters.theta_reused;
++            auto &invariant_bytes = uploaded_invariant ? counters.invariant_uploaded : counters.invariant_reused;
++            theta_bytes.fetch_add(theta_size * sizeof(double), std::memory_order_relaxed);
++            invariant_bytes.fetch_add(std::size_t(patterns) * sizeof(double), std::memory_order_relaxed);
++        }
++        return 0;
++    } catch (const std::exception &error) {
++        if (spectral_workspace) {
++            cudaStreamSynchronize(spectral_workspace->stream.value);
++            spectral_workspace.reset();
++        }
++        last_error = error.what();
++        return -1;
++    }
++}
++
++int iqgpu_theta_likelihood(const double *theta, const double *coefficients, int patterns, int width,
++                           int terms, int fused, double *output) {
++    try {
++        if (!theta || !coefficients || !output || patterns <= 0
++            || (width != 1 && width != 2 && width != 4 && width != 8)
++            || patterns % width != 0 || terms < 4 || terms > 128 || terms % 4 != 0) {
++            throw std::invalid_argument("Invalid DNA spectral likelihood dimensions");
++        }
++        if (!spectral_workspace) {
++            spectral_workspace.reset(new ThetaWorkspace);
++        }
++        auto &work = *spectral_workspace;
++        work.reserve(patterns, terms);
++        const auto stream = work.stream.value;
++        const bool keep_operands = retain_spectral_operands();
++        auto &operands = work.select_operands(theta, keep_operands);
++        operands.theta.upload(theta, std::size_t(patterns) * terms, stream, keep_operands);
++        work.coefficients.upload_slice(0, terms, coefficients, stream);
++        constexpr int threads = 128;
++        const int blocks = (patterns - 1) / threads + 1;
++        theta_likelihood_kernel<<<blocks, threads, 0, stream>>>(operands.theta.device.get(), work.coefficients.get(),
++            patterns, width, terms, fused != 0, work.results.get());
++        check(cudaGetLastError(), "launch spectral likelihood kernel");
++        check(cudaMemcpyAsync(output, work.results.get(), std::size_t(patterns) * sizeof(double),
++                             cudaMemcpyDeviceToHost, stream), "download spectral likelihoods");
++        check(cudaStreamSynchronize(stream), "compute spectral likelihoods");
++        return 0;
++    } catch (const std::exception &error) {
++        if (spectral_workspace) {
++            cudaStreamSynchronize(spectral_workspace->stream.value);
++            spectral_workspace.reset();
++        }
++        last_error = error.what();
++        return -1;
++    }
++}
++
++int iqgpu_theta_root_categories(const double *first, const double *second, const double *coefficients,
++    const int *states, int state_count, int patterns, int width, int categories, int model_states, int fused, double *output) {
++    try {
++        if (!first || !coefficients || !output || patterns <= 0
++            || (width != 1 && width != 2 && width != 4 && width != 8)
++            || patterns % width != 0 || categories <= 0 || categories > 32
++            || (model_states != 4 && model_states != 20 && model_states != 61)
++            || (states ? (state_count <= 0 || state_count > 256 || second) : (!second || state_count != 0))) {
++            throw std::invalid_argument("Invalid spectral root dimensions");
++        }
++        if (states) {
++            for (int pattern = 0; pattern < patterns; ++pattern) {
++                if (states[pattern] < 0 || states[pattern] >= state_count) {
++                    throw std::invalid_argument("Invalid spectral tip state");
++                }
++            }
++        }
++        if (!theta_root_workspace) {
++            theta_root_workspace.reset(new ThetaRootWorkspace);
++        }
++        auto &work = *theta_root_workspace;
++        work.reserve(patterns, categories, model_states, state_count);
++        const auto stream = work.stream.value;
++        const std::size_t results = std::size_t(patterns) * categories;
++        const std::size_t coefficients_size = std::size_t(categories) * model_states * (state_count ? state_count : 1);
++        work.first.upload_slice(0, results * model_states, first, stream);
++        work.coefficients.upload_slice(0, coefficients_size, coefficients, stream);
++        constexpr int threads = 128;
++        const int blocks = (patterns - 1) / threads + 1;
++        if (states) {
++            work.states.upload_slice(0, patterns, states, stream);
++            theta_root_categories_kernel<true><<<blocks, threads, 0, stream>>>(work.first.get(), nullptr,
++                work.coefficients.get(), work.states.get(), patterns, width, categories, model_states, fused != 0, work.category_likelihoods.get());
++        } else {
++            work.second.upload_slice(0, results * model_states, second, stream);
++            theta_root_categories_kernel<false><<<blocks, threads, 0, stream>>>(work.first.get(), work.second.get(),
++                work.coefficients.get(), nullptr, patterns, width, categories, model_states, fused != 0, work.category_likelihoods.get());
++        }
++        check(cudaGetLastError(), "launch root category likelihood kernel");
++        check(cudaMemcpyAsync(output, work.category_likelihoods.get(), results * sizeof(double),
++                             cudaMemcpyDeviceToHost, stream), "download root category likelihoods");
++        check(cudaStreamSynchronize(stream), "compute root category likelihoods");
++        return 0;
++    } catch (const std::exception &error) {
++        if (theta_root_workspace) {
++            cudaStreamSynchronize(theta_root_workspace->stream.value);
++            theta_root_workspace.reset();
++        }
++        last_error = error.what();
++        return -1;
++    }
++}
++
++const char *iqgpu_error() { return last_error.c_str(); }
++void iqgpu_destroy(void *handle) { delete static_cast<Context *>(handle); }
++
++// Compiled in the CUDA likelihood translation unit for the IQ-TREE 3 mixture build.
++#include <algorithm>
++
++namespace {
++
++constexpr int mixture_states = 20;
++constexpr int mixture_threads = 128;
++constexpr int mixture_max_categories = 1024;
++constexpr std::size_t mixture_tile_values = (32 * 1024 * 1024) / sizeof(double);
++
++int mixture_tile(int patterns, int width, int terms) {
++    if (patterns <= 0 || (width != 1 && width != 2 && width != 4 && width != 8)
++        || patterns % width || terms <= 0 || terms > mixture_max_categories * mixture_states) {
++        throw std::invalid_argument("Invalid mixture packet dimensions");
++    }
++    const auto capacity = std::max<std::size_t>(width, mixture_tile_values / terms / width * width);
++    return static_cast<int>(std::min<std::size_t>(patterns, capacity));
++}
++
++template<class T>
++struct MixtureBuffer {
++    DeviceBuffer<T> data;
++    std::size_t capacity = 0;
++
++    void reserve(std::size_t count) {
++        if (count > capacity) {
++            data.allocate(count);
++            capacity = count;
++        }
++    }
++
++    T *get() { return data.get(); }
++
++    void upload(std::size_t count, const T *source, cudaStream_t stream) {
++        reserve(count);
++        data.upload_slice(0, count, source, stream);
++    }
++
++    void download(std::size_t count, T *target, cudaStream_t stream) {
++        check(cudaMemcpyAsync(target, data.get(), count * sizeof(T), cudaMemcpyDeviceToHost, stream),
++              "download mixture packet");
++    }
++};
++
++struct MixtureWorkspace {
++    DeviceStream stream;
++    MixtureBuffer<double> left, right, output, coefficients, extra, invariant;
++    MixtureBuffer<double> left_matrices, right_matrices;
++    MixtureBuffer<int> left_tips, right_tips;
++    MixtureBuffer<std::uint16_t> left_scale, right_scale, output_scale;
++};
++
++thread_local std::unique_ptr<MixtureWorkspace> mixture_workspace;
++
++MixtureWorkspace &get_mixture_workspace() {
++    if (!mixture_workspace)
++        mixture_workspace.reset(new MixtureWorkspace);
++    return *mixture_workspace;
++}
++
++void mixture_failure(const std::exception &error) {
++    if (mixture_workspace) {
++        cudaStreamSynchronize(mixture_workspace->stream.value);
++        mixture_workspace.reset();
++    }
++    last_error = error.what();
++}
++
++__device__ double mixture_dot20(const double *coefficients, const double *values,
++                                int stride, bool fused, bool dual_right = false) {
++    double accumulator[4];
++    #pragma unroll
++    for (int lane = 0; lane < 4; ++lane)
++        accumulator[lane] = __dmul_rn(coefficients[lane], values[lane * stride]);
++    #pragma unroll
++    for (int term = 4; term < mixture_states; ++term) {
++        const int lane = term & 3;
++        accumulator[lane] = theta_multiply_add(coefficients[term], values[term * stride], accumulator[lane], fused);
++    }
++    const double first = __dadd_rn(accumulator[0], accumulator[1]);
++    // IQ-TREE 3 dotProductDualVec uses this grouping for the right dot product.
++    return dual_right ? __dadd_rn(__dadd_rn(first, accumulator[2]), accumulator[3])
++                      : __dadd_rn(first, __dadd_rn(accumulator[2], accumulator[3]));
++}
++
++struct MixtureDeviceSide {
++    const double *values;
++    const double *matrices;
++    const std::uint16_t *scale;
++    const int *tip;
++};
++
++__global__ void mixture_pruning_kernel(MixtureDeviceSide left, MixtureDeviceSide right,
++    const double *inverse, const double *invariant, double *output, std::uint16_t *scale_out,
++    int patterns, int width, int categories, int rates_per_component, int inverse_stride,
++    bool fused, bool safe, double floor, int scale_exp) {
++    const int pattern = blockIdx.x * blockDim.x + threadIdx.x;
++    const int category = blockIdx.y;
++    if (pattern >= patterns) {
++        return;
++    }
++    const auto terms = categories * mixture_states;
++    const int lane = pattern % width;
++    const auto offset = std::size_t(pattern - lane) * terms + category * mixture_states * width + lane;
++    const auto matrix_index = category * mixture_states * mixture_states;
++    const double *left_values = left.tip ? left.values + left.tip[pattern] * terms + category * mixture_states
++                                        : left.values + offset;
++    const double *right_values = right.tip ? right.values + right.tip[pattern] * terms + category * mixture_states
++                                            : right.values + offset;
++    const double *left_matrix = left.tip ? nullptr : left.matrices + matrix_index;
++    const double *right_matrix = right.tip ? nullptr : right.matrices + matrix_index;
++    const double *invert = inverse + (category / rates_per_component) * inverse_stride;
++    double product[mixture_states];
++    #pragma unroll
++    for (int state = 0; state < mixture_states; ++state) {
++        const double a = left_matrix
++            ? mixture_dot20(left_matrix + state * mixture_states, left_values, width, fused) : left_values[state];
++        const double b = right_matrix
++            ? mixture_dot20(right_matrix + state * mixture_states, right_values, width, fused, left_matrix != nullptr)
++            : right_values[state];
++        product[state] = __dmul_rn(a, b);
++    }
++
++    double maximum = 0.0;
++    double *site = output + offset;
++    #pragma unroll
++    for (int state = 0; state < mixture_states; ++state) {
++        const double value = mixture_dot20(invert + state * mixture_states, product, 1, fused);
++        site[state * width] = value;
++        maximum = fmax(maximum, fabs(value));
++    }
++    if (safe) {
++        const auto index = std::size_t(pattern) * categories + category;
++        unsigned int scale = (left.tip ? 0 : left.scale[index]) + (right.tip ? 0 : right.scale[index]);
++        // The upstream cherry path has no scaling pass.
++        if ((!left.tip || !right.tip) && maximum < floor && invariant[pattern] == 0.0) {
++            for (int state = 0; state < mixture_states; ++state)
++                site[state * width] = ldexp(site[state * width], scale_exp);
++            ++scale;
++        }
++        scale_out[index] = static_cast<std::uint16_t>(scale);
++    }
++}
++
++__global__ void mixture_scale_packet(MixtureDeviceSide left, MixtureDeviceSide right,
++    const double *invariant, double *output, std::uint16_t *scales, int patterns, int width, int terms,
++    double floor, int scale_exp) {
++    const int pattern = blockIdx.x * blockDim.x + threadIdx.x;
++    if (pattern >= patterns) {
++        return;
++    }
++    unsigned int scale = (left.tip ? 0 : left.scale[pattern]) + (right.tip ? 0 : right.scale[pattern]);
++    if ((!left.tip || !right.tip) && invariant[pattern] == 0.0) {
++        const int lane = pattern % width;
++        double *site = output + std::size_t(pattern - lane) * terms + lane;
++        double maximum = 0.0;
++        for (int term = 0; term < terms; ++term)
++            maximum = fmax(maximum, fabs(site[term * width]));
++        if (maximum < floor) {
++            for (int term = 0; term < terms; ++term)
++                site[term * width] = ldexp(site[term * width], scale_exp);
++            ++scale;
++        }
++    }
++    scales[pattern] = static_cast<std::uint16_t>(scale);
++}
++
++void check_mixture_side(const IqGpuMixtureSide &side, int state_count, int patterns) {
++    if (!side.values || (side.tips ? (side.matrices || side.scale) : (!side.matrices || !side.scale)))
++        throw std::invalid_argument("Invalid mixture child inputs");
++    if (side.tips) {
++        for (int i = 0; i < patterns; ++i) {
++            if (side.tips[i] < 0 || side.tips[i] >= state_count)
++                throw std::invalid_argument("Mixture tip state out of bounds");
++        }
++    }
++}
++
++}  // namespace
++
++int iqgpu_mixture_prune(const IqGpuMixtureSide *left, const IqGpuMixtureSide *right,
++    const double *inverse, const double *invariant, int patterns, int width, int categories,
++    int rates_per_component, int inverse_stride, int state_count, int fused, int safe,
++    double floor, int scale_exp, double *output, std::uint16_t *output_scale) {
++    try {
++        if (!left || !right || !inverse || !invariant || !output || !output_scale || categories <= 0
++            || categories > mixture_max_categories || rates_per_component <= 0 || categories % rates_per_component
++            || inverse_stride < mixture_states * mixture_states || state_count <= 0 || state_count > 256) {
++            throw std::invalid_argument("Invalid mixture pruning dimensions");
++        }
++        const int terms = categories * mixture_states;
++        const int tile = mixture_tile(patterns, width, terms);
++        check_mixture_side(*left, state_count, patterns);
++        check_mixture_side(*right, state_count, patterns);
++        auto &work = get_mixture_workspace();
++        const auto stream = work.stream.value;
++        const auto matrix_count = std::size_t(categories) * mixture_states * mixture_states;
++        const auto scale_width = safe ? categories : 1;
++        work.coefficients.upload(std::size_t(categories / rates_per_component) * inverse_stride, inverse, stream);
++        work.output.reserve(std::size_t(tile) * terms);
++        work.output_scale.reserve(std::size_t(tile) * scale_width);
++        if (left->tips) work.left.upload(std::size_t(state_count) * terms, left->values, stream);
++        else work.left_matrices.upload(matrix_count, left->matrices, stream);
++        if (right->tips) work.right.upload(std::size_t(state_count) * terms, right->values, stream);
++        else work.right_matrices.upload(matrix_count, right->matrices, stream);
++        for (int offset = 0; offset < patterns; offset += tile) {
++            const auto count = std::min(tile, patterns - offset);
++            const std::size_t start = std::size_t(offset) * terms;
++            const std::size_t values = std::size_t(count) * terms;
++            const std::size_t scale_start = std::size_t(offset) * scale_width;
++            const std::size_t scales = std::size_t(count) * scale_width;
++            if (left->tips) work.left_tips.upload(count, left->tips + offset, stream);
++            else {
++                work.left.upload(values, left->values + start, stream);
++                work.left_scale.upload(scales, left->scale + scale_start, stream);
++            }
++            if (right->tips) work.right_tips.upload(count, right->tips + offset, stream);
++            else {
++                work.right.upload(values, right->values + start, stream);
++                work.right_scale.upload(scales, right->scale + scale_start, stream);
++            }
++            work.invariant.upload(count, invariant + offset, stream);
++            MixtureDeviceSide a{work.left.get(), work.left_matrices.get(), work.left_scale.get(),
++                                left->tips ? work.left_tips.get() : nullptr};
++            MixtureDeviceSide b{work.right.get(), work.right_matrices.get(), work.right_scale.get(),
++                                right->tips ? work.right_tips.get() : nullptr};
++            const int blocks = (count - 1) / mixture_threads + 1;
++            mixture_pruning_kernel<<<dim3(blocks, categories), mixture_threads, 0, stream>>>(
++                a, b, work.coefficients.get(), work.invariant.get(), work.output.get(), work.output_scale.get(),
++                count, width, categories, rates_per_component, inverse_stride, fused != 0, safe != 0, floor, scale_exp);
++            check(cudaGetLastError(), "launch mixture pruning");
++            if (!safe) {
++                mixture_scale_packet<<<blocks, mixture_threads, 0, stream>>>(a, b, work.invariant.get(),
++                    work.output.get(), work.output_scale.get(), count, width, terms, floor, scale_exp);
++                check(cudaGetLastError(), "launch mixture packet scaling");
++            }
++            work.output.download(values, output + start, stream);
++            work.output_scale.download(scales, output_scale + scale_start, stream);
++        }
++        check(cudaStreamSynchronize(stream), "finish mixture pruning");
++        return 0;
++    } catch (const std::exception &error) {
++        mixture_failure(error);
++        return -1;
++    }
++}
++
++int iqgpu_mixture_root(const double *first, const double *second, const double *coefficients,
++    const int *tips, int state_count, int patterns, int width, int categories, int model_states, int fused, double *output) {
++    try {
++        if (!first || !coefficients || !output || model_states != mixture_states || categories <= 0 || categories > mixture_max_categories
++            || (tips ? (state_count <= 0 || state_count > 256 || second) : (!second || state_count != 0))) {
++            throw std::invalid_argument("Invalid mixture root operands");
++        }
++        const int terms = mixture_states * categories;
++        const int tile = mixture_tile(patterns, width, terms);
++        if (tips) {
++            for (int i = 0; i < patterns; ++i) {
++                if (tips[i] < 0 || tips[i] >= state_count)
++                    throw std::invalid_argument("Mixture root tip state out of bounds");
++            }
++        }
++        auto &work = get_mixture_workspace();
++        const auto stream = work.stream.value;
++        work.coefficients.upload(std::size_t(tips ? state_count : 1) * terms, coefficients, stream);
++        work.output.reserve(std::size_t(tile) * categories);
++        for (int offset = 0; offset < patterns; offset += tile) {
++            const auto count = std::min(tile, patterns - offset);
++            const auto values = std::size_t(count) * terms;
++            const auto start = std::size_t(offset) * terms;
++            const int blocks = (count - 1) / mixture_threads + 1;
++            work.left.upload(values, first + start, stream);
++            if (tips) {
++                work.left_tips.upload(count, tips + offset, stream);
++                theta_root_categories_kernel<true><<<blocks, mixture_threads, 0, stream>>>(work.left.get(), nullptr,
++                    work.coefficients.get(), work.left_tips.get(), count, width, categories, mixture_states,
++                    fused != 0, work.output.get());
++            } else {
++                work.right.upload(values, second + start, stream);
++                theta_root_categories_kernel<false><<<blocks, mixture_threads, 0, stream>>>(work.left.get(), work.right.get(),
++                    work.coefficients.get(), nullptr, count, width, categories, mixture_states, fused != 0, work.output.get());
++            }
++            check(cudaGetLastError(), "launch mixture root likelihood");
++            work.output.download(std::size_t(count) * categories, output + std::size_t(offset) * categories, stream);
++        }
++        check(cudaStreamSynchronize(stream), "finish mixture root likelihood");
++        return 0;
++    } catch (const std::exception &error) {
++        mixture_failure(error);
++        return -1;
++    }
++}
++
++int iqgpu_mixture_sites(const double *theta, const double *coefficients, const double *invariant,
++    int patterns, int width, int terms, int fused, double *first, double *curvatures) {
++    try {
++        if (!theta || !coefficients || !invariant || !first || !curvatures || terms % mixture_states)
++            throw std::invalid_argument("Invalid mixture derivative operands");
++        const int tile = mixture_tile(patterns, width, terms);
++        auto &work = get_mixture_workspace();
++        const auto stream = work.stream.value;
++        work.coefficients.upload(std::size_t(3) * terms, coefficients, stream);
++        work.output.reserve(tile);
++        work.extra.reserve(tile);
++        for (int offset = 0; offset < patterns; offset += tile) {
++            const int count = std::min(tile, patterns - offset);
++            const int blocks = (count - 1) / mixture_threads + 1;
++            work.left.upload(std::size_t(count) * terms, theta + std::size_t(offset) * terms, stream);
++            work.invariant.upload(count, invariant + offset, stream);
++            theta_sites_kernel<<<blocks, mixture_threads, 0, stream>>>(work.left.get(), work.coefficients.get(),
++                work.invariant.get(), count, width, terms, fused != 0, work.output.get(), work.extra.get());
++            check(cudaGetLastError(), "launch mixture derivatives");
++            work.output.download(count, first + offset, stream);
++            work.extra.download(count, curvatures + offset, stream);
++        }
++        check(cudaStreamSynchronize(stream), "finish mixture derivatives");
++        return 0;
++    } catch (const std::exception &error) {
++        mixture_failure(error);
++        return -1;
++    }
++}
++
++int iqgpu_mixture_likelihood(const double *theta, const double *coefficients, int patterns, int width,
++                             int terms, int fused, double *output) {
++    try {
++        if (!theta || !coefficients || !output || terms % mixture_states)
++            throw std::invalid_argument("Invalid buffered mixture likelihood operands");
++        const int tile = mixture_tile(patterns, width, terms);
++        auto &work = get_mixture_workspace();
++        const auto stream = work.stream.value;
++        work.coefficients.upload(terms, coefficients, stream);
++        work.output.reserve(tile);
++        for (int offset = 0; offset < patterns; offset += tile) {
++            const int count = std::min(tile, patterns - offset);
++            const int blocks = (count - 1) / mixture_threads + 1;
++            work.left.upload(std::size_t(count) * terms, theta + std::size_t(offset) * terms, stream);
++            theta_likelihood_kernel<<<blocks, mixture_threads, 0, stream>>>(work.left.get(), work.coefficients.get(),
++                count, width, terms, fused != 0, work.output.get());
++            check(cudaGetLastError(), "launch buffered mixture likelihood");
++            work.output.download(count, output + offset, stream);
++        }
++        check(cudaStreamSynchronize(stream), "finish buffered mixture likelihood");
++        return 0;
++    } catch (const std::exception &error) {
++        mixture_failure(error);
++        return -1;
++    }
++}
+diff --git a/tree/gpu/gpu_bridge.cpp b/tree/gpu/gpu_bridge.cpp
+new file mode 100644
+index 0000000..0513b58
+--- /dev/null
++++ b/tree/gpu/gpu_bridge.cpp
+@@ -0,0 +1,752 @@
++#include "gpu_bridge.h"
++#include "../phylotree.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <list>
++#include <memory>
++#include <stdexcept>
++#include <unordered_map>
++#include <vector>
++
++namespace {
++
++std::atomic<unsigned long> alignment_epoch{1};
++
++struct Statistics {
++    std::atomic<unsigned long> calls{0};
++    std::atomic<unsigned long> theta_packets{0};
++    std::atomic<unsigned long> fallbacks{0};
++    std::atomic<unsigned long> theta_scores{0};
++    std::atomic<unsigned long> theta_mismatched_vectors{0};
++    std::atomic<unsigned long> theta_roots[2]{};
++    std::atomic<unsigned long> theta_root_mismatches{0};
++    bool trace = std::getenv("IQTREE_CUDA_TRACE") != nullptr;
++
++    ~Statistics() {
++        if (trace) {
++            std::fprintf(stderr, "IQTREE_CUDA_STATS derivative_calls=%lu fallback_errors=%lu\n",
++                         calls.load(), fallbacks.load());
++            std::fprintf(stderr, "IQTREE_CUDA_THETA_PACKETS calls=%lu\n", theta_packets.load());
++            std::fprintf(stderr, "IQTREE_CUDA_THETA_SCORES calls=%lu mismatched_vectors=%lu\n",
++                         theta_scores.load(), theta_mismatched_vectors.load());
++            std::fprintf(stderr, "IQTREE_CUDA_THETA_ROOTS leaf=%lu internal=%lu mismatched_vectors=%lu\n",
++                         theta_roots[0].load(), theta_roots[1].load(), theta_root_mismatches.load());
++        }
++    }
++};
++
++Statistics &statistics() {
++    static Statistics stats;
++    return stats;
++}
++
++struct ResidencyStatistics {
++    std::atomic<unsigned long> alignment_uploads{0};
++    std::atomic<unsigned long> model_refreshes{0};
++    std::atomic<unsigned long long> alignment_bytes{0};
++
++    ~ResidencyStatistics() {
++        if (std::getenv("IQTREE_CUDA_TRACE")) {
++            std::fprintf(stderr,
++                         "IQTREE_CUDA_MODEL_RESIDENCY alignment_uploads=%lu model_refreshes=%lu alignment_bytes=%llu\n",
++                         alignment_uploads.load(), model_refreshes.load(), alignment_bytes.load());
++        }
++    }
++};
++
++ResidencyStatistics &residency_statistics() {
++    static ResidencyStatistics stats;
++    return stats;
++}
++
++struct BranchPlan {
++    struct Endpoint {
++        int buffer;
++        int matrix;
++    };
++
++    std::vector<IqGpuOperation> operations;
++    std::vector<double> lengths;
++    std::vector<bool> seen_tips;
++    std::vector<int> free_slots;
++    int slots = 0;
++
++    explicit BranchPlan(int taxa) : seen_tips(taxa, false) {}
++
++    Endpoint add_branch(int buffer, double length) {
++        if (!std::isfinite(length) || length < 0.0) {
++            throw std::invalid_argument("Invalid edge length");
++        }
++        const int matrix = lengths.size();
++        lengths.push_back(length);
++        return {buffer, matrix};
++    }
++
++    int combine(Endpoint left, Endpoint right, bool root = false) {
++        int destination = -1;
++        if (!root) {
++            if (free_slots.empty()) {
++                destination = slots++;
++            } else {
++                destination = free_slots.back();
++                free_slots.pop_back();
++            }
++        }
++        operations.push_back({destination, left.buffer, left.matrix, right.buffer, right.matrix});
++        for (const int child : {left.buffer, right.buffer}) {
++            if (child >= 0) {
++                free_slots.push_back(child);
++            }
++        }
++        return destination;
++    }
++
++    int traverse(Node *node, Node *parent) {
++        if (node->isLeaf()) {
++            const int tip = node->id;
++            if (tip < 0 || std::size_t(tip) >= seen_tips.size() || seen_tips[tip]) {
++                throw std::invalid_argument("Unexpected taxon index");
++            }
++            seen_tips[tip] = true;
++            return -tip - 1;
++        }
++
++        std::vector<Endpoint> children;
++        for (auto *neighbor : node->neighbors) {
++            if (neighbor->node != parent) {
++                const int child = traverse(neighbor->node, node);
++                children.push_back(add_branch(child, neighbor->length));
++            }
++        }
++        if (children.size() != 2) {
++            throw std::invalid_argument("CUDA branch optimizer requires a bifurcating tree");
++        }
++        return combine(children[0], children[1]);
++    }
++
++    void set_root(PhyloNeighbor *edge, PhyloNode *dad) {
++        const int left_buffer = traverse(dad, edge->node);
++        const int right_buffer = traverse(edge->node, dad);
++        const auto left = add_branch(left_buffer, 0.0);
++        const auto right = add_branch(right_buffer, 0.0);
++        combine(left, right, true);
++        if (std::find(seen_tips.begin(), seen_tips.end(), false) != seen_tips.end()) {
++            throw std::invalid_argument("CUDA tree does not include all alignment taxa");
++        }
++    }
++};
++
++bool same_operation(const IqGpuOperation &a, const IqGpuOperation &b) {
++    return a.destination == b.destination && a.left == b.left && a.right == b.right
++        && a.left_matrix == b.left_matrix && a.right_matrix == b.right_matrix;
++}
++
++struct Context {
++    std::unique_ptr<void, decltype(&iqgpu_destroy)> handle{nullptr, iqgpu_destroy};
++    const Alignment *alignment = nullptr;
++    const Pattern *pattern_buffer = nullptr;
++    unsigned long epoch = 0;
++    int patterns = 0;
++    int tips = 0;
++    int states = 0;
++    int categories = 0;
++    std::vector<IqGpuOperation> operations;
++    std::vector<double> lengths, frequencies, Q, rates, mixture;
++    std::vector<double> weights;
++    std::vector<const void *> pattern_states;
++    std::vector<PML::StateType> checked_states;
++    std::vector<std::uint64_t> checked_symbols;
++    std::unordered_map<double, std::vector<double>> transitions;
++    std::vector<double> root_matrix, first, second;
++
++    void check(int status) {
++        if (status != 0) {
++            throw std::runtime_error(iqgpu_error());
++        }
++    }
++
++    bool matches_alignment(Alignment *aln, int new_states, int new_categories,
++                           unsigned long current_epoch, bool retain_alignment) const {
++        if (!handle || alignment != aln || aln->data() != pattern_buffer
++            || aln->getNPattern() != std::size_t(patterns) || aln->getNSeq() != std::size_t(tips)
++            || new_states != states || new_categories != categories
++            || (!retain_alignment && epoch != current_epoch)) {
++            return false;
++        }
++        const bool check_states = retain_alignment && epoch != current_epoch;
++        for (int p = 0; p < patterns; ++p) {
++            const auto &pattern = aln->at(p);
++            if (pattern.frequency != weights[p] || pattern.data() != pattern_states[p]
++                || (check_states && (pattern.size() != std::size_t(tips)
++                    || !std::equal(pattern.begin(), pattern.end(), checked_states.begin() + std::size_t(p) * tips)))) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    bool matches_model(const std::vector<double> &pi, const std::vector<double> &q,
++                       const std::vector<double> &gamma, const std::vector<double> &mix,
++                       unsigned long current_epoch) const {
++        return epoch == current_epoch && pi == frequencies && q == Q && gamma == rates && mix == mixture;
++    }
++
++    bool matches_plan(const BranchPlan &plan) const {
++        return lengths == plan.lengths && operations.size() == plan.operations.size()
++            && std::equal(operations.begin(), operations.end(), plan.operations.begin(), same_operation);
++    }
++
++    std::vector<double> transition_matrices(ModelSubst *model, const BranchPlan &plan) {
++        const auto matrix_size = std::size_t(categories) * states * states;
++        std::vector<double> matrices(matrix_size * plan.lengths.size());
++        for (std::size_t edge = 0; edge + 1 < plan.lengths.size(); ++edge) {
++            const double length = plan.lengths[edge];
++            auto entry = transitions.find(length);
++            if (entry == transitions.end()) {
++                if (transitions.size() >= 2 * plan.lengths.size()) {
++                    transitions.clear();
++                }
++                auto &value = transitions[length];
++                value.resize(matrix_size);
++                for (int category = 0; category < categories; ++category) {
++                    double *out = value.data() + category * states * states;
++                    if (length == 0.0) {
++                        for (int state = 0; state < states; ++state) {
++                            out[state * states + state] = 1.0;
++                        }
++                    } else {
++                        model->computeTransMatrix(length * rates[category], out);
++                    }
++                }
++                entry = transitions.find(length);
++            }
++            std::copy(entry->second.begin(), entry->second.end(), matrices.data() + edge * matrix_size);
++        }
++        return matrices;
++    }
++
++    void replan(ModelSubst *model, const BranchPlan &plan) {
++        const auto matrices = transition_matrices(model, plan);
++        check(iqgpu_set_plan(handle.get(), plan.slots, plan.operations.data(), plan.operations.size()));
++        check(iqgpu_set_matrices(handle.get(), matrices.data()));
++        operations = plan.operations;
++        lengths = plan.lengths;
++    }
++
++    std::vector<std::uint64_t> symbol_masks(Alignment *aln, ModelSubst *model) const {
++        std::vector<double> tip_lh(states);
++        std::vector<std::uint64_t> state_masks(std::size_t(aln->STATE_UNKNOWN) + 1);
++        for (std::size_t state = 0; state < state_masks.size(); ++state) {
++            model->computeTipLikelihood(static_cast<PML::StateType>(state), tip_lh.data());
++            for (int entry = 0; entry < states; ++entry) {
++                if (tip_lh[entry] == 1.0) {
++                    state_masks[state] |= std::uint64_t{1} << entry;
++                } else if (tip_lh[entry] != 0.0) {
++                    throw std::invalid_argument("CUDA backend requires binary tip state masks");
++                }
++            }
++        }
++        return state_masks;
++    }
++
++    bool refresh_model(Alignment *aln, ModelSubst *model, const BranchPlan &plan,
++                       const std::vector<double> &pi, const std::vector<double> &q,
++                       const std::vector<double> &gamma, const std::vector<double> &mix,
++                       unsigned long current_epoch) {
++        if (symbol_masks(aln, model) != checked_symbols) {
++            return false;
++        }
++        frequencies = pi;
++        Q = q;
++        rates = gamma;
++        mixture = mix;
++        transitions.clear();
++        check(iqgpu_set_model_priors(handle.get(), frequencies.data(), mixture.data()));
++        replan(model, plan);
++        epoch = current_epoch;
++        residency_statistics().model_refreshes.fetch_add(1, std::memory_order_relaxed);
++        return true;
++    }
++
++    void prepare(Alignment *aln, ModelSubst *model, const BranchPlan &plan,
++                 std::vector<double> pi, std::vector<double> q, std::vector<double> gamma,
++                 std::vector<double> mix, bool retain_alignment, unsigned long current_epoch) {
++        handle.reset();
++        alignment = aln;
++        pattern_buffer = aln->data();
++        epoch = current_epoch;
++        patterns = aln->getNPattern();
++        tips = aln->getNSeq();
++        states = pi.size();
++        categories = gamma.size();
++        operations = plan.operations;
++        lengths = plan.lengths;
++        frequencies = std::move(pi);
++        Q = std::move(q);
++        rates = std::move(gamma);
++        mixture = std::move(mix);
++        transitions.clear();
++        const auto matrix_size = std::size_t(categories) * states * states;
++        const auto matrices = transition_matrices(model, plan);
++        weights.resize(patterns);
++        pattern_states.resize(patterns);
++        std::vector<std::uint64_t> masks(std::size_t(patterns) * tips);
++        const auto state_masks = symbol_masks(aln, model);
++        if (retain_alignment) {
++            checked_symbols = state_masks;
++            checked_states.resize(std::size_t(patterns) * tips);
++        }
++        for (int p = 0; p < patterns; ++p) {
++            const auto &pattern = aln->at(p);
++            weights[p] = pattern.frequency;
++            pattern_states[p] = pattern.data();
++            if (retain_alignment) {
++                if (pattern.size() != std::size_t(tips)) {
++                    throw std::invalid_argument("Unexpected pattern size in CUDA alignment");
++                }
++                std::copy(pattern.begin(), pattern.end(), checked_states.begin() + std::size_t(p) * tips);
++            }
++            for (int tip = 0; tip < tips; ++tip) {
++                const auto mask = state_masks.at(pattern[tip]);
++                if (!mask) {
++                    throw std::invalid_argument("Unsupported symbol in CUDA likelihood");
++                }
++                masks[std::size_t(tip) * patterns + p] = mask;
++            }
++        }
++        std::unique_ptr<void, decltype(&iqgpu_destroy)> candidate(
++            iqgpu_create(states, categories, patterns, tips, plan.slots, lengths.size(),
++                         operations.data(), operations.size(), masks.data(), weights.data(),
++                         frequencies.data(), mixture.data()), iqgpu_destroy);
++        if (!candidate) {
++            throw std::runtime_error(iqgpu_error());
++        }
++        check(iqgpu_set_matrices(candidate.get(), matrices.data()));
++        root_matrix.resize(matrix_size);
++        first.resize(matrix_size);
++        second.resize(matrix_size);
++        handle = std::move(candidate);
++        auto &stats = residency_statistics();
++        stats.alignment_uploads.fetch_add(1, std::memory_order_relaxed);
++        const unsigned int mask_bytes = states == 4 ? 1 : (states == 20 ? 4 : 8);
++        stats.alignment_bytes.fetch_add(static_cast<unsigned long long>(patterns) *
++            (static_cast<unsigned long long>(tips) * mask_bytes + sizeof(double)), std::memory_order_relaxed);
++    }
++
++    IqGpuResult derivatives(ModelSubst *model, double length) {
++        const int stride = states * states;
++        for (int c = 0; c < categories; ++c) {
++            auto *d1 = first.data() + c * stride;
++            auto *d2 = second.data() + c * stride;
++            model->computeTransDerv(length * rates[c], root_matrix.data() + c * stride, d1, d2);
++            for (int entry = 0; entry < stride; ++entry) {
++                d1[entry] *= rates[c];
++                d2[entry] *= rates[c] * rates[c];
++            }
++        }
++        check(iqgpu_set_matrix(handle.get(), lengths.size() - 1, root_matrix.data()));
++        IqGpuResult result{};
++        check(iqgpu_score(handle.get(), first.data(), second.data(), &result, nullptr));
++        return result;
++    }
++};
++
++// Estimate each partition's peak device allocation, including branch derivatives.
++double partition_workspace_bytes(Alignment &aln, const BranchPlan &plan, int states, int categories) {
++    static const bool enabled = [] {
++        const char *value = std::getenv("IQTREE_CUDA_PARTITION_RESIDENCY");
++        return !value || std::strcmp(value, "0") != 0;
++    }();
++    if (!enabled) {
++        return 0;
++    }
++    const double operations = plan.operations.size();
++    const double patterns = aln.getNPattern();
++    const double tips = aln.getNSeq();
++    // Include masks, weights, reduction buffers, the largest pruning workspace,
++    // cached edge sides, rates, matrices, derivatives and DNA tip-pair tables.
++    const double pattern_values = tips + 4 + operations * states + categories * (2 * states + 1);
++    const double matrix_values = categories * ((plan.lengths.size() + 2.0) * states * states + 80 * operations);
++    return sizeof(double) * (patterns * pattern_values + matrix_values + states + categories)
++           + sizeof(IqGpuOperation) * operations;
++}
++
++Context &branch_context(Alignment *aln, double estimate, int workers) {
++    struct Entry {
++        Context workspace;
++        std::size_t bytes = 0;
++    };
++    thread_local Context transient;
++    thread_local std::list<Entry> resident;
++    thread_local std::size_t reserved = 0;
++
++    // Divide the memory allowance among the search workers.
++    constexpr std::size_t cache_budget = 512 * 1024 * 1024;
++    const std::size_t budget = cache_budget / std::max(1, workers);
++    if (estimate <= 0 || estimate > budget) {
++        return transient;
++    }
++    const auto bytes = static_cast<std::size_t>(estimate);
++    auto entry = std::find_if(resident.begin(), resident.end(), [aln](const Entry &item) {
++        return item.workspace.alignment == aln;
++    });
++    if (entry == resident.end()) {
++        resident.emplace_front();
++    } else {
++        reserved -= entry->bytes;
++        resident.splice(resident.begin(), resident, entry);
++    }
++    while (reserved + bytes > budget) {
++        reserved -= resident.back().bytes;
++        resident.pop_back();
++    }
++    resident.front().bytes = bytes;
++    reserved += bytes;
++    return resident.front().workspace;
++}
++
++}  // namespace
++
++bool iqtreeCudaSelected() {
++    static const bool enabled = [] {
++        const char *value = std::getenv("IQTREE_LIKELIHOOD_BACKEND");
++        if (!value || std::strcmp(value, "cuda") != 0) {
++            return false;
++        }
++        if (!iqgpu_available()) {
++            std::fprintf(stderr, "IQTREE_CUDA_FALLBACK %s\n", iqgpu_error());
++            return false;
++        }
++        return true;
++    }();
++    return enabled;
++}
++
++void iqtreeCudaInvalidate() {
++    if (iqtreeCudaSelected()) {
++        alignment_epoch.fetch_add(1, std::memory_order_relaxed);
++    }
++}
++
++bool iqtreeCudaThetaRootSelected() {
++    static const bool enabled = [] {
++        const char *value = std::getenv("IQTREE_CUDA_THETA_ROOT_SCORE");
++        return !value || std::strcmp(value, "1") == 0;
++    }();
++    return enabled && !Params::getInstance().partition_file && iqtreeCudaSelected();
++}
++
++void iqtreeCudaRecordThetaRoot(bool leaf) {
++    statistics().theta_roots[leaf ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
++}
++
++void iqtreeCudaThetaRootMismatch() {
++    statistics().theta_root_mismatches.fetch_add(1, std::memory_order_relaxed);
++}
++
++bool iqtreeCudaThetaScoreSelected() {
++    static const bool enabled = [] {
++        const char *value = std::getenv("IQTREE_CUDA_THETA_SCORE");
++        return !value || std::strcmp(value, "1") == 0;
++    }();
++    return enabled && !Params::getInstance().partition_file && iqtreeCudaSelected();
++}
++
++bool iqtreeCudaThetaSelected(PhyloTree *tree) {
++    static const bool prefer_spectral_derivatives = [] {
++        const char *value = std::getenv("IQTREE_CUDA_THETA_SCORE");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    if (tree && tree->aln && tree->aln->num_states == 4 && iqtreeCudaThetaScoreSelected()) {
++        // High-category DNA fits need the original SIMD summation order for Newton steps.
++        auto *rate = tree->getRate();
++        if (prefer_spectral_derivatives || (rate && rate->getNRate() >= 8)) {
++            return true;
++        }
++    }
++    static const bool enabled = [] {
++        const char *value = std::getenv("IQTREE_CUDA_LINKED_THETA");
++        return !value || std::strcmp(value, "1") == 0;
++    }();
++    const auto &params = Params::getInstance();
++    return enabled && params.partition_file && params.partition_type == BRLEN_SCALE && iqtreeCudaSelected();
++}
++
++bool iqtreeCudaVerifyThetaScore() {
++    static const bool enabled = std::getenv("IQTREE_CUDA_VERIFY_THETA_SCORE") != nullptr;
++    return enabled;
++}
++
++void iqtreeCudaRecordThetaScore() {
++    statistics().theta_scores.fetch_add(1, std::memory_order_relaxed);
++}
++
++void iqtreeCudaThetaScoreMismatch() {
++    statistics().theta_mismatched_vectors.fetch_add(1, std::memory_order_relaxed);
++}
++
++void iqtreeCudaRecordTheta() {
++    auto &stats = statistics();
++    if (stats.calls.fetch_add(1, std::memory_order_relaxed) == 0) {
++        std::fprintf(stderr, "IQTREE_CUDA_ACTIVE FP64 branch likelihood/derivatives (spectral)\n");
++    }
++}
++
++void iqtreeCudaRecordThetaPacket() {
++    statistics().theta_packets.fetch_add(1, std::memory_order_relaxed);
++    iqtreeCudaRecordTheta();
++}
++
++bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result) {
++    if (iqtreeCudaThetaSelected(&tree)) {
++        return false;
++    }
++    if (!iqtreeCudaSelected() || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
++        return false;
++    }
++    const auto &params = Params::getInstance();
++    if (params.partition_file && params.partition_type != BRLEN_OPTIMIZE
++        && params.partition_type != BRLEN_FIX) {
++        static const bool experimental = [] {
++            const char *value = std::getenv("IQTREE_CUDA_LINKED_PARTITIONS");
++            return value && std::strcmp(value, "1") == 0;
++        }();
++        if (!experimental) {
++            static std::atomic<bool> reported{false};
++            if (!reported.exchange(true)) {
++                std::fprintf(stderr, "IQTREE_CPU_LINKED_PARTITIONS edge-linked branch optimization\n");
++            }
++            return false;
++        }
++    }
++    auto *model = tree.getModel();
++    auto *rate = tree.getRate();
++    auto *aln = tree.aln;
++    if (!model || !rate || !aln || !tree.getModelFactory() || tree.getModelFactory()->getASC() != ASC_NONE
++        || !model->isReversible() || model->isSiteSpecificModel() || model->getNMixtures() != 1
++        || rate->isSiteSpecificRate() || rate->getPInvar() != 0.0) {
++        return false;
++    }
++    const int states = aln->num_states;
++    const int categories = rate->getNRate();
++    if ((states != 4 && states != 20 && states != 61) || states != model->num_states
++        || categories < 1 || categories > 32 || categories != rate->getNDiscreteRate()
++        || aln->getNSeq() < 3 || aln->getNPattern() == 0
++        || aln->getNPattern() > std::size_t(std::numeric_limits<int>::max())
++        || !std::isfinite(edge->length) || edge->length <= 0.0) {
++        return false;
++    }
++
++    Context *selected = nullptr;
++    try {
++        BranchPlan plan(aln->getNSeq());
++        plan.set_root(edge, dad);
++        std::vector<double> frequencies(states), q(states * states), gamma(categories), mix(categories);
++        model->getStateFrequency(frequencies.data());
++        model->getQMatrix(q.data());
++        for (int category = 0; category < categories; ++category) {
++            gamma[category] = rate->getRate(category);
++            mix[category] = rate->getProp(category);
++        }
++        static const bool retain_alignment = [] {
++            const char *value = std::getenv("IQTREE_CUDA_MODEL_RESIDENCY");
++            return !value || std::strcmp(value, "0") != 0;
++        }();
++        const double estimate = retain_alignment && params.partition_file
++            ? partition_workspace_bytes(*aln, plan, states, categories) : 0;
++        auto &context = branch_context(aln, estimate, params.num_threads);
++        selected = &context;
++        const auto current_epoch = alignment_epoch.load(std::memory_order_relaxed);
++        bool reusable = context.matches_alignment(aln, states, categories, current_epoch, retain_alignment)
++            && context.operations.size() == plan.operations.size() && context.lengths.size() == plan.lengths.size();
++        if (reusable && !context.matches_model(frequencies, q, gamma, mix, current_epoch)) {
++            reusable = retain_alignment && context.refresh_model(aln, model, plan, frequencies, q, gamma, mix, current_epoch);
++        }
++        if (!reusable) {
++            context.prepare(aln, model, plan, std::move(frequencies), std::move(q),
++                            std::move(gamma), std::move(mix), retain_alignment, current_epoch);
++        } else if (!context.matches_plan(plan)) {
++            context.replan(model, plan);
++        }
++        result = context.derivatives(model, edge->length);
++        auto &stats = statistics();
++        if (stats.calls.fetch_add(1, std::memory_order_relaxed) == 0) {
++            std::fprintf(stderr, "IQTREE_CUDA_ACTIVE FP64 branch likelihood/derivatives (%d states, %d rate categories)\n",
++                         states, categories);
++        }
++        return true;
++    } catch (const std::exception &error) {
++        if (selected) {
++            selected->handle.reset();
++        }
++        auto &stats = statistics();
++        if (stats.fallbacks.fetch_add(1, std::memory_order_relaxed) == 0) {
++            std::fprintf(stderr, "IQTREE_CUDA_FALLBACK %s\n", error.what());
++        }
++        return false;
++    }
++}
++
++namespace {
++struct MixtureExecutions {
++    std::atomic<unsigned long> prune{0}, root{0}, derivatives{0}, buffered{0}, failures{0};
++    bool trace = std::getenv("IQTREE_CUDA_TRACE") != nullptr;
++
++    ~MixtureExecutions() {
++        if (trace) {
++            std::fprintf(stderr,
++                "IQTREE_CUDA_MIXTURE_STATS prune=%lu root=%lu derivatives=%lu buffered=%lu errors=%lu\n",
++                prune.load(), root.load(), derivatives.load(), buffered.load(), failures.load());
++        }
++    }
++};
++
++MixtureExecutions &mixture_executions() {
++    static MixtureExecutions executions;
++    return executions;
++}
++}  // namespace
++
++bool iqtreeCudaMixtureSelected() {
++    static const bool enabled = [] {
++        const char *value = std::getenv("IQTREE_CUDA_MIXTURE");
++        return !value || std::strcmp(value, "0") != 0;
++    }();
++    return enabled && iqtreeCudaSelected();
++}
++
++void iqtreeCudaMixtureRecord(IqGpuMixtureStage stage, int status) {
++    auto &stats = mixture_executions();
++    if (status != 0) {
++        if (stats.failures.fetch_add(1, std::memory_order_relaxed) == 0 && stats.trace)
++            std::fprintf(stderr, "IQTREE_CUDA_MIXTURE_FALLBACK %s\n", iqgpu_error());
++        return;
++    }
++    switch (stage) {
++        case IqGpuMixtureStage::prune: ++stats.prune; break;
++        case IqGpuMixtureStage::root: ++stats.root; break;
++        case IqGpuMixtureStage::derivatives: ++stats.derivatives; break;
++        case IqGpuMixtureStage::buffered: ++stats.buffered; break;
++    }
++}
++
++#include <cerrno>
++#include <mutex>
++#include <stdexcept>
++#include <system_error>
++
++#ifdef __linux__
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++namespace {
++struct MixtureMappings {
++    std::mutex lock;
++    std::unordered_map<double *, std::size_t> sizes;
++};
++
++MixtureMappings &mixture_mappings() {
++    static MixtureMappings mappings;
++    return mappings;
++}
++
++const char *mixture_workspace_name(IqGpuMixtureWorkspace workspace) {
++    switch (workspace) {
++    case IqGpuMixtureWorkspace::theta: return "theta";
++    case IqGpuMixtureWorkspace::nni: return "nni";
++    case IqGpuMixtureWorkspace::partials: return "partials";
++    }
++    throw std::logic_error("Unknown mixture likelihood workspace");
++}
++
++double *map_mixture_workspace(const char *directory, std::size_t bytes, const char *workspace_name) {
++    if (bytes > std::size_t(std::numeric_limits<off_t>::max())) {
++        throw std::length_error("Mixture workspace is larger than the file offset limit");
++    }
++    const std::string path = std::string(directory) + "/.iqtree-lh-XXXXXX";
++    std::vector<char> name(path.begin(), path.end());
++    name.push_back('\0');
++    const int fd = mkstemp(name.data());
++    if (fd < 0)
++        throw std::system_error(errno, std::generic_category(), "create mixture workspace");
++    // Keep the file private and release disk space even if the run is interrupted.
++    if (unlink(name.data()) != 0) {
++        const int error = errno;
++        close(fd);
++        throw std::system_error(error, std::generic_category(), "unlink mixture workspace");
++    }
++    const int reserved = posix_fallocate(fd, 0, static_cast<off_t>(bytes));
++    if (reserved != 0) {
++        close(fd);
++        throw std::system_error(reserved, std::generic_category(), "reserve mixture workspace on disk");
++    }
++    void *address = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    const int error = errno;
++    close(fd);
++    if (address == MAP_FAILED)
++        throw std::system_error(error, std::generic_category(), "map mixture workspace");
++    auto *data = static_cast<double *>(address);
++    try {
++        auto &registry = mixture_mappings();
++        std::lock_guard<std::mutex> guard(registry.lock);
++        registry.sizes.emplace(data, bytes);
++    } catch (...) {
++        munmap(data, bytes);
++        throw;
++    }
++    std::fprintf(stderr, "IQTREE_MIXTURE_WORKSPACE bytes=%zu storage=file workspace=%s\n", bytes, workspace_name);
++    return data;
++}
++}  // namespace
++#endif
++
++double *iqtreeMixtureWorkspaceAllocate(std::size_t count, bool mixture, IqGpuMixtureWorkspace workspace) {
++    const char *directory = std::getenv("IQTREE_LH_SPILL_DIR");
++    if (!mixture || !directory || !*directory || !count)
++        return aligned_alloc<double>(count);
++    if (count > std::numeric_limits<std::size_t>::max() / sizeof(double))
++        throw std::length_error("Mixture workspace size overflow");
++#ifdef __linux__
++    const auto bytes = count * sizeof(double);
++    const auto *workspace_name = mixture_workspace_name(workspace);
++    const auto *nni_only = std::getenv("IQTREE_LH_SPILL_NNI_ONLY");
++    if (nni_only && std::strcmp(nni_only, "1") == 0 && workspace != IqGpuMixtureWorkspace::nni) {
++        auto *result = aligned_alloc<double>(count);
++        std::fprintf(stderr, "IQTREE_MIXTURE_WORKSPACE bytes=%zu storage=ram workspace=%s\n", bytes, workspace_name);
++        return result;
++    }
++    return map_mixture_workspace(directory, bytes, workspace_name);
++#else
++    throw std::runtime_error("IQTREE_LH_SPILL_DIR requires Linux");
++#endif
++}
++
++void iqtreeMixtureWorkspaceFree(double *&pointer) {
++    if (!pointer)
++        return;
++#ifdef __linux__
++    std::size_t bytes = 0;
++    {
++        auto &registry = mixture_mappings();
++        std::lock_guard<std::mutex> guard(registry.lock);
++        auto entry = registry.sizes.find(pointer);
++        if (entry != registry.sizes.end()) {
++            bytes = entry->second;
++            registry.sizes.erase(entry);
++        }
++    }
++    if (bytes) {
++        munmap(pointer, bytes);
++        pointer = nullptr;
++        return;
++    }
++#endif
++    aligned_free(pointer);
++}
+diff --git a/tree/gpu/gpu_bridge.h b/tree/gpu/gpu_bridge.h
+new file mode 100644
+index 0000000..9c11f18
+--- /dev/null
++++ b/tree/gpu/gpu_bridge.h
+@@ -0,0 +1,31 @@
++#pragma once
++
++#include "likelihood_api.h"
++
++class PhyloTree;
++class PhyloNeighbor;
++class PhyloNode;
++
++bool iqtreeCudaSelected();
++void iqtreeCudaInvalidate();
++bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result);
++
++bool iqtreeCudaThetaSelected(PhyloTree *tree = nullptr);
++void iqtreeCudaRecordTheta();
++bool iqtreeCudaThetaScoreSelected();
++bool iqtreeCudaVerifyThetaScore();
++void iqtreeCudaRecordThetaScore();
++void iqtreeCudaThetaScoreMismatch();
++bool iqtreeCudaThetaRootSelected();
++void iqtreeCudaRecordThetaRoot(bool leaf);
++void iqtreeCudaThetaRootMismatch();
++void iqtreeCudaRecordThetaPacket();
++
++enum class IqGpuMixtureStage { prune, root, derivatives, buffered };
++bool iqtreeCudaMixtureSelected();
++void iqtreeCudaMixtureRecord(IqGpuMixtureStage stage, int status);
++
++#include <cstddef>
++enum class IqGpuMixtureWorkspace { theta, nni, partials };
++double *iqtreeMixtureWorkspaceAllocate(std::size_t count, bool mixture, IqGpuMixtureWorkspace workspace);
++void iqtreeMixtureWorkspaceFree(double *&pointer);
+diff --git a/tree/gpu/likelihood_api.h b/tree/gpu/likelihood_api.h
+new file mode 100644
+index 0000000..a864f03
+--- /dev/null
++++ b/tree/gpu/likelihood_api.h
+@@ -0,0 +1,67 @@
++#pragma once
++
++#include <cstdint>
++
++// Backend boundary. No CUDA or IQ-TREE types cross it.
++struct IqGpuOperation {
++    int destination;
++    int left;       // Negative values encode tips as -(tip + 1).
++    int left_matrix;
++    int right;
++    int right_matrix;
++};
++
++struct IqGpuResult {
++    double log_likelihood;
++    double first;
++    double second;
++};
++
++extern "C" {
++int iqgpu_available();
++// The last operation evaluates the root across its right-hand edge.
++void *iqgpu_create(int states, int categories, int patterns, int tips, int slots, int matrices,
++                   const IqGpuOperation *operations, int operation_count,
++                   const std::uint64_t *tip_masks, const double *pattern_weights,
++                   const double *frequencies, const double *category_weights);
++int iqgpu_set_plan(void *context, int slots, const IqGpuOperation *operations, int operation_count);
++// Upload new priors independently of topology, masks and matrix storage.
++int iqgpu_set_model_priors(void *context, const double *frequencies, const double *category_weights);
++int iqgpu_set_matrices(void *context, const double *matrices);
++int iqgpu_set_matrix(void *context, int index, const double *matrix);
++int iqgpu_score(void *context, const double *first, const double *second,
++                IqGpuResult *result, double *site_log_likelihoods);
++// One DNA derivative and curvature per pattern, in the CPU SIMD layout.
++int iqgpu_theta_sites(const double *theta, const double *coefficients, const double *invariant,
++                      int patterns, int width, int terms, int fused, double *first, double *curvature);
++// Spectral dot product in IQ-TREE 3 SIMD order, before invariant sites, scaling, and log.
++int iqgpu_theta_likelihood(const double *theta, const double *coefficients, int patterns, int width,
++                           int terms, int fused, double *output);
++// State dot products for each rate category, in IQ-TREE 3 SIMD order.
++int iqgpu_theta_root_categories(const double *first, const double *second, const double *coefficients,
++    const int *states, int state_count, int patterns, int width, int categories, int model_states, int fused, double *output);
++const char *iqgpu_error();
++void iqgpu_destroy(void *context);
++}
++
++// All partials use IQ-TREE's SIMD-packed layout. Leaf values index by symbol.
++struct IqGpuMixtureSide {
++    const double *values;
++    const double *matrices;
++    const std::uint16_t *scale;
++    const int *tips;
++};
++
++extern "C" {
++int iqgpu_mixture_prune(const IqGpuMixtureSide *left, const IqGpuMixtureSide *right,
++    const double *inverse, const double *invariant, int patterns, int width, int categories,
++    int rates_per_component, int inverse_stride, int state_count, int fused, int safe,
++    double floor, int scale_exp, double *output, std::uint16_t *output_scale);
++int iqgpu_mixture_root(const double *first, const double *second, const double *coefficients,
++    const int *tips, int state_count, int patterns, int width, int categories, int model_states,
++    int fused, double *output);
++int iqgpu_mixture_sites(const double *theta, const double *coefficients, const double *invariant,
++    int patterns, int width, int terms, int fused, double *first, double *curvatures);
++int iqgpu_mixture_likelihood(const double *theta, const double *coefficients, int patterns, int width,
++                             int terms, int fused, double *output);
++}
+diff --git a/tree/phylokernelnew.h b/tree/phylokernelnew.h
+index 8969beb..2de4b62 100644
+--- a/tree/phylokernelnew.h
++++ b/tree/phylokernelnew.h
+@@ -1,3 +1,8 @@
++#ifdef IQTREE_CUDA_THETA
++#include "gpu/gpu_bridge.h"
++#include <cstring>
++#endif
++
+ /*
+  * phylokernelnew.h
+  * Newly revised kernel based on vectorizing over alignment patterns
+@@ -1405,6 +1410,51 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
+         len_right = etmp;
+ 	}
+ 
++#ifdef IQTREE_CUDA_THETA
++    if (!SITE_MODEL && nstates == 20 && model->getNMixtures() > 1 && ncat_mix <= 1024
++        && node->degree() == 3 && model_factory->getASC() == ASC_NONE
++        && ptn_lower < ptn_upper && ptn_upper - ptn_lower <= std::size_t(std::numeric_limits<int>::max())
++        && iqtreeCudaMixtureSelected()) {
++        static thread_local std::vector<int> left_tips;
++        static thread_local std::vector<int> right_tips;
++        const auto count = ptn_upper - ptn_lower;
++        const auto scale_offset = ptn_lower * (SAFE_NUMERIC ? ncat_mix : 1);
++        auto prepare_side = [&](PhyloNeighbor *child, const double *matrix, const double *tip_values,
++                                std::vector<int> &tips) {
++            if (!child->node->isLeaf()) {
++                return IqGpuMixtureSide{child->partial_lh + ptn_lower * block, matrix,
++                                       child->scale_num + scale_offset, nullptr};
++            }
++            tips.resize(count);
++            auto row = this->getConvertedSequenceByNumber(child->node->id);
++            for (size_t index = 0; index < count; ++index) {
++                const size_t pattern = ptn_lower + index;
++                tips[index] = pattern < orig_nptn
++                    ? (row ? row[pattern] : aln->at(pattern)[child->node->id]) : aln->STATE_UNKNOWN;
++            }
++            return IqGpuMixtureSide{tip_values, nullptr, nullptr, tips.data()};
++        };
++        const auto state_count = int(aln->STATE_UNKNOWN) + 1;
++        const double *right_tips_table = right->node->isLeaf()
++            ? partial_lh_leaves + std::size_t(state_count) * block : nullptr;
++        const auto a = prepare_side(left, eleft, partial_lh_leaves, left_tips);
++        const auto b = prepare_side(right, eright, right_tips_table, right_tips);
++        const int status = iqgpu_mixture_prune(&a, &b, inv_evec, ptn_invar + ptn_lower,
++            int(count), int(VectorClass::size()), int(ncat_mix), int(denom),
++            int(get_safe_upper_limit(nstates) * nstates), state_count, sse >= LK_AVX_FMA, SAFE_NUMERIC,
++            SCALING_THRESHOLD, SCALING_THRESHOLD_EXP, dad_branch->partial_lh + ptn_lower * block,
++            dad_branch->scale_num + scale_offset);
++        iqtreeCudaMixtureRecord(IqGpuMixtureStage::prune, status);
++        if (status == 0) {
++            if (Params::getInstance().buffer_mem_save) {
++                aligned_free(partial_lh_leaves);
++                aligned_free(echildren);
++            }
++            return;
++        }
++    }
++#endif
++
+     if (node->degree() > 3) {
+         /*--------------------- multifurcating node ------------------*/
+ 
+@@ -2365,6 +2415,74 @@ void PhyloTree::computeLikelihoodDervGenericSIMD(PhyloNeighbor *dad_branch, Phyl
+         }
+     }
+ 
++#ifdef IQTREE_CUDA_THETA
++    if (!SITE_MODEL && !SAFE_NUMERIC && nstates == 4 && ncat_mix == ncat && ncat <= 32
++        && !isMixlen() && model->getNMixtures() == 1 && !model->isSiteSpecificModel()
++        && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
++        && num_threads == 1 && num_packets == 1 && theta_all && G_matrix
++        && gradient_vector && hessian_diagonal && branch_id >= 0 && branch_id < branchNum
++        && iqtreeCudaThetaSelected(this)) {
++        if (!theta_computed) {
++#ifdef KERNEL_FIX_STATES
++            computeLikelihoodBufferSIMD<VectorClass, SAFE_NUMERIC, nstates, FMA, SITE_MODEL>(
++                dad_branch, dad, 0, nptn, 0);
++#else
++            computeLikelihoodBufferGenericSIMD<VectorClass, SAFE_NUMERIC, FMA, SITE_MODEL>(
++                dad_branch, dad, 0, nptn, 0);
++#endif
++            theta_computed = true;
++        }
++        static thread_local std::vector<double> coefficients;
++        static thread_local std::vector<double> curvatures;
++        coefficients.resize(3 * block);
++        curvatures.resize(nptn);
++        std::copy(val0, val0 + block, coefficients.begin());
++        std::copy(val1, val1 + block, coefficients.begin() + block);
++        std::copy(val2, val2 + block, coefficients.begin() + 2 * block);
++        double *site_gradient = G_matrix + g_index;
++        const int status = iqgpu_theta_sites(theta_all, coefficients.data(), ptn_invar,
++            int(nptn), int(VectorClass::size()), int(block), sse >= LK_AVX_FMA,
++            site_gradient, curvatures.data());
++        if (status == 0) {
++            VectorClass first(0.0), second(0.0);
++            for (size_t ptn = 0; ptn < nptn; ptn += VectorClass::size()) {
++                const VectorClass weights = VectorClass().load_a(ptn_freq + ptn);
++                first = mul_add(VectorClass().load_a(site_gradient + ptn), weights, first);
++                second += VectorClass().load(curvatures.data() + ptn) * weights;
++            }
++            const double gradient = horizontal_add(first);
++            const double curvature = horizontal_add(second);
++            if (std::isfinite(gradient) && std::isfinite(curvature)) {
++                *df = gradient_vector[branch_id] = gradient;
++                *ddf = hessian_diagonal[branch_id] = curvature;
++                iqtreeCudaRecordTheta();
++                return;
++            }
++        }
++    }
++#endif
++
++#ifdef IQTREE_CUDA_THETA
++    const bool use_cuda_packets = !SITE_MODEL && !SAFE_NUMERIC && nstates == 4 && ncat_mix == ncat
++        && ncat <= 32 && !isMixlen() && model->getNMixtures() == 1 && !model->isSiteSpecificModel()
++        && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
++        && num_packets > 1 && theta_all && G_matrix && gradient_vector && hessian_diagonal
++        && branch_id >= 0 && branch_id < branchNum && iqtreeCudaThetaSelected(this);
++    const bool use_mixture_packets = !SITE_MODEL && nstates == 20 && model->getNMixtures() > 1
++        && ncat_mix <= 1024 && !isMixlen() && !model->isSiteSpecificModel()
++        && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
++        && theta_all && G_matrix && gradient_vector && hessian_diagonal
++        && branch_id >= 0 && branch_id < branchNum && iqtreeCudaMixtureSelected();
++    const auto packet_sites = use_mixture_packets ? iqgpu_mixture_sites : iqgpu_theta_sites;
++    std::vector<double> packet_coefficients;
++    if (use_cuda_packets || use_mixture_packets) {
++        packet_coefficients.resize(3 * block);
++        std::copy(val0, val0 + block, packet_coefficients.begin());
++        std::copy(val1, val1 + block, packet_coefficients.begin() + block);
++        std::copy(val2, val2 + block, packet_coefficients.begin() + 2 * block);
++    }
++#endif
++
+     VectorClass *all_dfvec = nullptr;
+     VectorClass *all_ddfvec = nullptr;
+     size_t nmixlen = getNMixlen(), nmixlen2 = nmixlen*nmixlen;
+@@ -2393,6 +2511,40 @@ void PhyloTree::computeLikelihoodDervGenericSIMD(PhyloNeighbor *dad_branch, Phyl
+ #endif
+         }
+ 
++#ifdef IQTREE_CUDA_THETA
++        if ((use_cuda_packets || use_mixture_packets) && ptn_lower < ptn_upper && ptn_upper <= nptn) {
++            static thread_local std::vector<double> curvatures;
++            const auto packet_size = ptn_upper - ptn_lower;
++            curvatures.resize(packet_size);
++            double *site_gradient = G_matrix + g_index + ptn_lower;
++            const int status = packet_sites(theta_all + ptn_lower * block, packet_coefficients.data(),
++                ptn_invar + ptn_lower, int(packet_size), int(VectorClass::size()), int(block), sse >= LK_AVX_FMA,
++                site_gradient, curvatures.data());
++            if (use_mixture_packets && status != 0)
++                iqtreeCudaMixtureRecord(IqGpuMixtureStage::derivatives, status);
++            if (status == 0) {
++                VectorClass first(0.0), second(0.0);
++                for (size_t ptn = ptn_lower; ptn < ptn_upper && ptn < orig_nptn; ptn += VectorClass::size()) {
++                    const auto offset = ptn - ptn_lower;
++                    const VectorClass weights = VectorClass().load_a(ptn_freq + ptn);
++                    first = mul_add(VectorClass().load_a(site_gradient + offset), weights, first);
++                    second += VectorClass().load(curvatures.data() + offset) * weights;
++                }
++                const double gradient = horizontal_add(first);
++                const double curvature = horizontal_add(second);
++                if (std::isfinite(gradient) && std::isfinite(curvature)) {
++                    all_df += gradient;
++                    all_ddf += curvature;
++                    if (use_mixture_packets)
++                        iqtreeCudaMixtureRecord(IqGpuMixtureStage::derivatives, 0);
++                    else
++                        iqtreeCudaRecordThetaPacket();
++                    continue;
++                }
++            }
++        }
++#endif
++
+         if (isMixlen()) {
+             // mixed branch length model
+             VectorClass lh_ptn;
+@@ -2791,6 +2943,18 @@ double PhyloTree::computeLikelihoodBranchGenericSIMD(PhyloNeighbor *dad_branch,
+     vector<size_t> limits;
+     computeBounds<VectorClass>(num_threads, num_packets, nptn, limits);
+ 
++#ifdef IQTREE_CUDA_THETA
++    const bool gpu_mixture_root = !SITE_MODEL && nstates == 20 && model->getNMixtures() > 1
++        && ncat_mix <= 1024 && !model->isSiteSpecificModel() && ASC_type == ASC_NONE
++        && nptn <= std::size_t(std::numeric_limits<int>::max()) && iqtreeCudaMixtureSelected();
++    const bool gpu_root = gpu_mixture_root || (!SITE_MODEL && (nstates == 4 || nstates == 20 || nstates == 61)
++        && ncat_mix == ncat && ncat <= 32
++        && model->getNMixtures() == 1 && !model->isSiteSpecificModel() && ASC_type == ASC_NONE
++        && nptn <= std::size_t(std::numeric_limits<int>::max()) && iqtreeCudaThetaRootSelected());
++    const auto score_root = gpu_mixture_root ? iqgpu_mixture_root : iqgpu_theta_root_categories;
++    const bool verify_root = gpu_root && iqtreeCudaVerifyThetaScore();
++#endif
++
+     if (dad->isLeaf()) {
+         // cout << "PhyloTree::computeLikelihoodBrachGenericSIMD dad->isLeaf()" << endl << flush;
+     	// special treatment for TIP-INTERNAL NODE case
+@@ -2863,6 +3027,27 @@ double PhyloTree::computeLikelihoodBranchGenericSIMD(PhyloNeighbor *dad_branch,
+             for (vector<TraversalInfo>::iterator it = traversal_info.begin(); it != traversal_info.end(); it++) {
+                 computePartialLikelihood(*it, ptn_lower, ptn_upper, packet_id);
+             }
++#ifdef IQTREE_CUDA_THETA
++            bool gpu_root_ready = false;
++            if (gpu_root && ptn_upper > ptn_lower) {
++                static thread_local std::vector<int> states;
++                states.resize(ptn_upper - ptn_lower);
++                for (size_t ptn = ptn_lower; ptn < ptn_upper; ++ptn) {
++                    states[ptn - ptn_lower] = ptn < orig_nptn
++                        ? (stateRow ? stateRow[ptn] : (aln->at(ptn))[dad->id]) : unknown;
++                }
++                const int status = score_root(dad_branch->partial_lh + ptn_lower * block,
++                    nullptr, partial_lh_node, states.data(), int(unknown) + 1, int(states.size()),
++                    int(VectorClass::size()), int(ncat_mix), nstates, sse >= LK_AVX_FMA,
++                    _pattern_lh_cat + ptn_lower * ncat_mix);
++                gpu_root_ready = status == 0;
++                if (gpu_mixture_root)
++                    iqtreeCudaMixtureRecord(IqGpuMixtureStage::root, status);
++                if (gpu_root_ready) {
++                    iqtreeCudaRecordThetaRoot(true);
++                }
++            }
++#endif
+             double *vec_tip = buffer_partial_lh_ptr + block*VectorClass::size() * packet_id;
+ 
+             for (size_t ptn = ptn_lower; ptn < ptn_upper; ptn+=VectorClass::size()) {
+@@ -2889,36 +3074,58 @@ double PhyloTree::computeLikelihoodBranchGenericSIMD(PhyloNeighbor *dad_branch,
+                         partial_lh_dad += nstates;
+                     }
+                 } else { // normal model
+-                    //load tip vector
+-                    for (size_t i = 0; i < VectorClass::size(); i++) {
+-                        int state;
+-                        if (ptn+i < orig_nptn) {
+-                            if (stateRow!=nullptr) {
+-                                state =  stateRow[ptn+i];
++#ifdef IQTREE_CUDA_THETA
++                    if (!gpu_root_ready || verify_root)
++#endif
++                    {
++                        //load tip vector
++                        for (size_t i = 0; i < VectorClass::size(); i++) {
++                            int state;
++                            if (ptn+i < orig_nptn) {
++                                if (stateRow!=nullptr) {
++                                    state =  stateRow[ptn+i];
++                                } else {
++                                    state = (aln->at(ptn+i))[dad->id];
++                                }
++                            } else if (ptn+i < max_orig_nptn) {
++                                state = unknown;
++                            } else if (ptn+i < nptn) {
++                                state = model_factory->unobserved_ptns[ptn+i-max_orig_nptn][dad->id];
+                             } else {
+-                                state = (aln->at(ptn+i))[dad->id];
++                                state = aln->STATE_UNKNOWN;
++                            }
++                            const double *lh_tip = partial_lh_node + block*state;
++                            double *this_vec_tip = vec_tip+i;
++                            for (size_t c = 0; c < block; c++) {
++                                *this_vec_tip = lh_tip[c];
++                                this_vec_tip += VectorClass::size();
+                             }
+-                        } else if (ptn+i < max_orig_nptn) {
+-                            state = unknown;
+-                        } else if (ptn+i < nptn) {
+-                            state = model_factory->unobserved_ptns[ptn+i-max_orig_nptn][dad->id];
+-                        } else {
+-                            state = aln->STATE_UNKNOWN;
+-                        }
+-                        const double *lh_tip = partial_lh_node + block*state;
+-                        double *this_vec_tip = vec_tip+i;
+-                        for (size_t c = 0; c < block; c++) {
+-                            *this_vec_tip = lh_tip[c];
+-                            this_vec_tip += VectorClass::size();
+                         }
+                     }
+                     // compute likelihood per category
+                     for (size_t c = 0; c < ncat_mix; c++) {
++#ifdef IQTREE_CUDA_THETA
++                        if (!gpu_root_ready || verify_root) {
++                            VectorClass expected;
++#else
++                        VectorClass &expected = lh_cat[c];
++#endif
+     #ifdef KERNEL_FIX_STATES
+-                        dotProductVec<VectorClass, VectorClass, nstates, FMA>(lh_node, partial_lh_dad, lh_cat[c]);
++                        dotProductVec<VectorClass, VectorClass, nstates, FMA>(lh_node, partial_lh_dad, expected);
+     #else
+-                        dotProductVec<VectorClass, VectorClass, FMA>(lh_node, partial_lh_dad, lh_cat[c], nstates);
++                        dotProductVec<VectorClass, VectorClass, FMA>(lh_node, partial_lh_dad, expected, nstates);
+     #endif
++#ifdef IQTREE_CUDA_THETA
++                            if (gpu_root_ready) {
++                                double reference[VectorClass::size()];
++                                expected.store(reference);
++                                if (std::memcmp(reference, &lh_cat[c], sizeof(reference)) != 0) {
++                                    iqtreeCudaThetaRootMismatch();
++                                }
++                            }
++                            lh_cat[c] = expected;
++                        }
++#endif
+                         if (!SAFE_NUMERIC)
+                             lh_ptn += lh_cat[c];
+                         lh_node += nstates;
+@@ -3028,6 +3235,22 @@ double PhyloTree::computeLikelihoodBranchGenericSIMD(PhyloNeighbor *dad_branch,
+                 computePartialLikelihood(*it, ptn_lower, ptn_upper, packet_id);
+             }
+ 
++#ifdef IQTREE_CUDA_THETA
++            bool gpu_root_ready = false;
++            if (gpu_root && ptn_upper > ptn_lower) {
++                const int status = score_root(node_branch->partial_lh + ptn_lower * block,
++                    dad_branch->partial_lh + ptn_lower * block, val, nullptr, 0, int(ptn_upper - ptn_lower),
++                    int(VectorClass::size()), int(ncat_mix), nstates, sse >= LK_AVX_FMA,
++                    _pattern_lh_cat + ptn_lower * ncat_mix);
++                gpu_root_ready = status == 0;
++                if (gpu_mixture_root)
++                    iqtreeCudaMixtureRecord(IqGpuMixtureStage::root, status);
++                if (gpu_root_ready) {
++                    iqtreeCudaRecordThetaRoot(false);
++                }
++            }
++#endif
++
+             VectorClass vc_tree_lh(0.0);
+             VectorClass vc_prob_const(0.0);
+             for (size_t ptn = ptn_lower; ptn < ptn_upper; ptn+=VectorClass::size()) {
+@@ -3056,11 +3279,28 @@ double PhyloTree::computeLikelihoodBranchGenericSIMD(PhyloNeighbor *dad_branch,
+                 } else {
+                     double *val_tmp = val;
+                     for (size_t c = 0; c < ncat_mix; c++) {
++#ifdef IQTREE_CUDA_THETA
++                        if (!gpu_root_ready || verify_root) {
++                            VectorClass expected;
++#else
++                        VectorClass &expected = lh_cat[c];
++#endif
+     #ifdef KERNEL_FIX_STATES
+-                        dotProduct3Vec<VectorClass, double, nstates, FMA>(val_tmp, partial_lh_node, partial_lh_dad, lh_cat[c]);
++                        dotProduct3Vec<VectorClass, double, nstates, FMA>(val_tmp, partial_lh_node, partial_lh_dad, expected);
+     #else
+-                        dotProduct3Vec<VectorClass, double, FMA>(val_tmp, partial_lh_node, partial_lh_dad, lh_cat[c], nstates);
++                        dotProduct3Vec<VectorClass, double, FMA>(val_tmp, partial_lh_node, partial_lh_dad, expected, nstates);
+     #endif
++#ifdef IQTREE_CUDA_THETA
++                            if (gpu_root_ready) {
++                                double reference[VectorClass::size()];
++                                expected.store(reference);
++                                if (std::memcmp(reference, &lh_cat[c], sizeof(reference)) != 0) {
++                                    iqtreeCudaThetaRootMismatch();
++                                }
++                            }
++                            lh_cat[c] = expected;
++                        }
++#endif
+                         if (!SAFE_NUMERIC)
+                             lh_ptn += lh_cat[c];
+                         partial_lh_node += nstates;
+@@ -3369,6 +3609,31 @@ double PhyloTree::computeLikelihoodFromBufferGenericSIMD()
+         }
+     }
+ 
++#ifdef IQTREE_CUDA_THETA
++    std::vector<double> gpu_dot_products;
++    bool gpu_available = false;
++    bool verify_gpu = false;
++    const bool mixture_score = !SITE_MODEL && nstates == 20 && model->getNMixtures() > 1
++        && ncat_mix <= 1024 && !model->isSiteSpecificModel() && ASC_type == ASC_NONE
++        && nptn <= std::size_t(std::numeric_limits<int>::max()) && iqtreeCudaMixtureSelected();
++    if (mixture_score || (!SITE_MODEL && nstates == 4 && ncat_mix == ncat && ncat <= 32
++        && model->getNMixtures() == 1 && !model->isSiteSpecificModel()
++        && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
++        && iqtreeCudaThetaScoreSelected())) {
++        gpu_dot_products.resize(nptn);
++        const auto score_buffer = mixture_score ? iqgpu_mixture_likelihood : iqgpu_theta_likelihood;
++        const int status = score_buffer(theta_all, val0, int(nptn), int(VectorClass::size()),
++            int(block), sse >= LK_AVX_FMA, gpu_dot_products.data());
++        gpu_available = status == 0;
++        if (mixture_score)
++            iqtreeCudaMixtureRecord(IqGpuMixtureStage::buffered, status);
++        verify_gpu = iqtreeCudaVerifyThetaScore();
++        if (gpu_available) {
++            iqtreeCudaRecordThetaScore();
++        }
++    }
++#endif
++
+     double all_tree_lh(0.0), all_prob_const(0.0);
+     int nsize = nptn / VectorClass::size() + 1;
+     double* all_lh = new double[nsize];
+@@ -3398,7 +3663,24 @@ double PhyloTree::computeLikelihoodFromBufferGenericSIMD()
+                 theta += nstates;
+             }
+         } else {
+-            dotProductVec<VectorClass, double, FMA>(val0, theta, lh_ptn, block);
++#ifdef IQTREE_CUDA_THETA
++            if (gpu_available) {
++                lh_ptn.load(gpu_dot_products.data() + ptn);
++                if (verify_gpu) {
++                    VectorClass cpu_dot;
++                    dotProductVec<VectorClass, double, FMA>(val0, theta, cpu_dot, block);
++                    double cpu_values[VectorClass::size()];
++                    cpu_dot.store(cpu_values);
++                    if (std::memcmp(cpu_values, gpu_dot_products.data() + ptn, sizeof(cpu_values)) != 0) {
++                        iqtreeCudaThetaScoreMismatch();
++                        lh_ptn = cpu_dot;
++                    }
++                }
++            } else
++#endif
++            {
++                dotProductVec<VectorClass, double, FMA>(val0, theta, lh_ptn, block);
++            }
+         }
+ 
+         // Sum later to avoid underflow of invariant sites
+diff --git a/tree/phylotree.cpp b/tree/phylotree.cpp
+index 47f422b..7b31869 100644
+--- a/tree/phylotree.cpp
++++ b/tree/phylotree.cpp
+@@ -20,6 +20,9 @@
+  *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
+  ***************************************************************************/
+ #include "phylotree.h"
++#ifdef IQTREE_USE_CUDA
++#include "gpu/gpu_bridge.h"
++#endif
+ #include "utils/starttree.h"
+ #include "utils/progress.h"  //for progress_display
+ //#include "rateheterogeneity.h"
+@@ -27,6 +30,11 @@
+ #include "alignment/alignmentsummary.h"
+ #include <algorithm>
+ #include <limits>
++#ifdef IQTREE_BENCH_LIKELIHOOD
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#endif
+ #include "utils/timeutil.h"
+ #include "utils/pllnni.h"
+ #include "phylosupertree.h"
+@@ -231,8 +239,16 @@ void myPartitionsDestroy(partitionList *pl) {
+ PhyloTree::~PhyloTree() {
+     doneComputingDistances();
+     aligned_free(nni_scale_num);
++#ifdef IQTREE_USE_CUDA
++    iqtreeMixtureWorkspaceFree(nni_partial_lh);
++#else
+     aligned_free(nni_partial_lh);
++#endif
++#ifdef IQTREE_USE_CUDA
++    iqtreeMixtureWorkspaceFree(central_partial_lh);
++#else
+     aligned_free(central_partial_lh);
++#endif
+     aligned_free(central_scale_num);
+     aligned_free(central_partial_pars);
+     aligned_free(cost_matrix);
+@@ -250,7 +266,11 @@ PhyloTree::~PhyloTree() {
+     aligned_free(_pattern_lh);
+     aligned_free(_pattern_scaling);
+     aligned_free(_site_lh);
++#ifdef IQTREE_USE_CUDA
++    iqtreeMixtureWorkspaceFree(theta_all);
++#else
+     aligned_free(theta_all);
++#endif
+     aligned_free(buffer_scale_all);
+     aligned_free(buffer_partial_lh);
+     aligned_free(ptn_freq);
+@@ -385,6 +405,9 @@ void PhyloTree::copyPhyloTreeMixlen(PhyloTree *tree, int c, bool borrowSummary)
+ 
+ #define FAST_NAME_CHECK 1
+ void PhyloTree::setAlignment(Alignment *alignment) {
++#ifdef IQTREE_USE_CUDA
++    iqtreeCudaInvalidate();
++#endif
+     aln = alignment;
+     //double checkStart = getRealTime();
+     size_t nseq = aln->getNSeq();
+@@ -682,6 +705,9 @@ Node* PhyloTree::newNode(int node_id, int node_name) {
+ }
+ 
+ void PhyloTree::clearAllPartialLH(bool make_null) {
++#ifdef IQTREE_USE_CUDA
++    iqtreeCudaInvalidate();
++#endif
+     if (!root) {
+         return;
+     }
+@@ -938,7 +964,11 @@ void PhyloTree::initializeAllPartialLh() {
+     if (!_pattern_scaling)
+         _pattern_scaling = aligned_alloc<double>(mem_size);
+     if (!theta_all)
++#ifdef IQTREE_USE_CUDA
++        theta_all = iqtreeMixtureWorkspaceAllocate(block_size, model->getNMixtures() > 1 && !model->isSiteSpecificModel(), IqGpuMixtureWorkspace::theta);
++#else
+         theta_all = aligned_alloc<double>(block_size);
++#endif
+     if (!buffer_scale_all)
+         buffer_scale_all = aligned_alloc<double>(mem_size);
+     if (!buffer_partial_lh) {
+@@ -970,15 +1000,27 @@ void PhyloTree::initializeAllPartialLh() {
+ void PhyloTree::deleteAllPartialLh() {
+     //Note: aligned_free now sets the pointer to nullptr
+     //      (so there's no need to do that explicitly any more)
++#ifdef IQTREE_USE_CUDA
++    iqtreeMixtureWorkspaceFree(central_partial_lh);
++#else
+     aligned_free(central_partial_lh);
++#endif
+     aligned_free(central_scale_num);
+     aligned_free(central_partial_pars);
+     aligned_free(nni_scale_num);
++#ifdef IQTREE_USE_CUDA
++    iqtreeMixtureWorkspaceFree(nni_partial_lh);
++#else
+     aligned_free(nni_partial_lh);
++#endif
+     aligned_free(ptn_invar);
+     aligned_free(ptn_freq);
+     aligned_free(ptn_freq_pars);
++#ifdef IQTREE_USE_CUDA
++    iqtreeMixtureWorkspaceFree(theta_all);
++#else
+     aligned_free(theta_all);
++#endif
+     aligned_free(buffer_scale_all);
+     aligned_free(buffer_partial_lh);
+     aligned_free(_pattern_lh_cat);
+@@ -1115,7 +1157,11 @@ void PhyloTree::initializeAllPartialLh(int &index, int &indexlh, PhyloNode *node
+         size_t IT_NUM = 2;
+         if (!nni_partial_lh) {
+             // allocate memory only once!
++#ifdef IQTREE_USE_CUDA
++            nni_partial_lh = iqtreeMixtureWorkspaceAllocate(IT_NUM*block_size, model->getNMixtures() > 1 && !model->isSiteSpecificModel(), IqGpuMixtureWorkspace::nni);
++#else
+             nni_partial_lh = aligned_alloc<double>(IT_NUM*block_size);
++#endif
+             nni_scale_num = aligned_alloc<UBYTE>(IT_NUM*scale_block_size);
+         }
+ 
+@@ -1129,7 +1175,11 @@ void PhyloTree::initializeAllPartialLh(int &index, int &indexlh, PhyloNode *node
+             if (verbose_mode >= VB_MAX)
+                 cout << "Allocating " << mem_size * sizeof(double) << " bytes for partial likelihood vectors" << endl;
+             try {
++#ifdef IQTREE_USE_CUDA
++                central_partial_lh = iqtreeMixtureWorkspaceAllocate(mem_size, model->getNMixtures() > 1 && !model->isSiteSpecificModel(), IqGpuMixtureWorkspace::partials);
++#else
+                 central_partial_lh = aligned_alloc<double>(mem_size);
++#endif
+             } catch (std::bad_alloc &ba) {
+                 outError("Not enough memory for partial likelihood vectors (bad_alloc)");
+             }
+@@ -1285,6 +1335,31 @@ double PhyloTree::computeLikelihood(double *pattern_lh, bool save_log_value) {
+ //        current_it_back = (PhyloNeighbor*) nei->node->findNeighbor(root);
+ //        assert(current_it_back);
+     }
++#ifdef IQTREE_BENCH_LIKELIHOOD
++    // Benchmark-only build. Fixed model/tree required by the caller.
++    static bool benchmarked = false;
++    const char *setting = std::getenv("IQTREE_LH_BENCH_REPEATS");
++    if (setting && !benchmarked && params && params->fixed_branch_length && save_log_value) {
++        char *end = nullptr;
++        const long repeats = std::strtol(setting, &end, 10);
++        if (end != setting && *end == '\0' && repeats >= 1 && repeats <= 200) {
++            benchmarked = true;
++            auto *inner_root = (PhyloNode *)root->neighbors[0]->node;
++            auto *dad = (PhyloNode *)current_it_back->node;
++            // Warm the tip and model caches, then invalidate only node partials.
++            computeLikelihoodBranch(current_it, dad, true);
++            for (long i = 0; i < repeats; ++i) {
++                inner_root->clearAllPartialLh(false, (PhyloNode *)root);
++                const auto begin = std::chrono::steady_clock::now();
++                const double value = computeLikelihoodBranch(current_it, dad, true);
++                const double elapsed = std::chrono::duration<double>(
++                    std::chrono::steady_clock::now() - begin).count();
++                std::fprintf(stderr, "IQTREE_LH_BENCH,%ld,%zu,%.17g,%.9g\n",
++                             i, aln->getNPattern(), value, elapsed);
++            }
++        }
++    }
++#endif
+     double score;
+ //    string root_name = ROOT_NAME;
+ //    Node *vroot = findLeafName(root_name);
+diff --git a/tree/phylotreesse.cpp b/tree/phylotreesse.cpp
+index e340fda..50685cb 100644
+--- a/tree/phylotreesse.cpp
++++ b/tree/phylotreesse.cpp
+@@ -18,6 +18,9 @@
+  *   59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.             *
+  ***************************************************************************/
+ #include "phylotree.h"
++#ifdef IQTREE_USE_CUDA
++#include "gpu/gpu_bridge.h"
++#endif
+ #include "vectorclass/instrset.h"
+ 
+ #if INSTRSET < 2
+@@ -217,12 +220,34 @@ double PhyloTree::computeLikelihoodBranch(PhyloNeighbor *dad_branch, PhyloNode *
+ }
+ 
+ void PhyloTree::computeLikelihoodDerv(PhyloNeighbor *dad_branch, PhyloNode *dad, double *df, double *ddf) {
++#ifdef IQTREE_USE_CUDA
++    IqGpuResult gpu{};
++    if (params && params->dating_method.empty() && tryIqtreeCudaBranch(*this, dad_branch, dad, gpu)) {
++        if (!central_partial_lh) {
++            initializeAllPartialLh();
++        }
++        *df = gpu.first;
++        *ddf = gpu.second;
++        if (gradient_vector && hessian_diagonal && dad_branch->id >= 0 && dad_branch->id < branchNum) {
++            gradient_vector[dad_branch->id] = *df;
++            hessian_diagonal[dad_branch->id] = *ddf;
++        }
++        // The native CUDA path leaves the SIMD theta cache invalid.
++        theta_computed = false;
++        return;
++    }
++#endif
+ 	(this->*computeLikelihoodDervPointer)(dad_branch, dad, df, ddf);
+ }
+ 
+ 
+ double PhyloTree::computeLikelihoodFromBuffer() {
+ 	ASSERT(current_it && current_it_back);
++#ifdef IQTREE_USE_CUDA
++    if (iqtreeCudaSelected() && !theta_computed) {
++        return (this->*computeLikelihoodBranchPointer)(current_it, (PhyloNode*)current_it_back->node, true);
++    }
++#endif
+ 
+     // TODO: buffer stuff for mixlen model
+ 	if (computeLikelihoodFromBufferPointer && optimize_by_newton)

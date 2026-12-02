@@ -1,0 +1,90 @@
+--- a/native/iqtree/gpu_bridge.cpp
++++ b/native/iqtree/gpu_bridge.cpp
+@@ -153,6 +153,7 @@
+     std::vector<double> lengths, frequencies, Q, rates, mixture;
+     std::vector<double> weights;
+     std::vector<const void *> pattern_states;
++    bool cacheable_partition = false;
+     std::vector<PML::StateType> checked_states;
+     std::vector<std::uint64_t> checked_symbols;
+     std::unordered_map<double, std::vector<double>> transitions;
+@@ -350,6 +351,48 @@
+     }
+ };
+ 
++// Bound each inactive context by a conservative estimate of its device buffers.
++bool can_cache_partition(Alignment &aln, const BranchPlan &plan, int states, int categories) {
++    static const bool enabled = [] {
++        const char *value = std::getenv("IQTREE_CUDA_PARTITION_RESIDENCY");
++        return !value || std::strcmp(value, "0") != 0;
++    }();
++    if (!enabled) {
++        return false;
++    }
++    constexpr double max_retained_bytes = 32.0 * 1024 * 1024;
++    const double operations = plan.operations.size();
++    const double patterns = aln.getNPattern();
++    const double tips = aln.getNSeq();
++    // Include masks, weights, reduction buffers, the largest pruning workspace,
++    // cached edge sides, rates, matrices, derivatives and DNA tip-pair tables.
++    const double pattern_values = tips + 4 + operations * states + categories * (2 * states + 1);
++    const double matrix_values = categories * ((plan.lengths.size() + 2.0) * states * states + 80 * operations);
++    const double bytes = sizeof(double) * (patterns * pattern_values + matrix_values + states + categories)
++                       + sizeof(IqGpuOperation) * operations;
++    return bytes <= max_retained_bytes;
++}
++
++Context &partition_context(Alignment *aln, bool cacheable) {
++    thread_local Context active;
++    thread_local Context inactive;
++    if (!cacheable) {
++        if (inactive.handle) {
++            inactive = Context{};
++        }
++    } else if (active.alignment != aln) {
++        if (!active.cacheable_partition) {
++            active = Context{};
++        }
++        if (inactive.alignment != aln) {
++            inactive = Context{};
++        }
++        std::swap(active, inactive);
++    }
++    active.cacheable_partition = cacheable;
++    return active;
++}
++
+ }  // namespace
+ 
+ bool iqtreeCudaSelected() {
+@@ -456,7 +499,7 @@
+         return false;
+     }
+ 
+-    thread_local Context context;
++    Context *selected = nullptr;
+     try {
+         BranchPlan plan(aln->getNSeq());
+         plan.set_root(edge, dad);
+@@ -471,6 +514,10 @@
+             const char *value = std::getenv("IQTREE_CUDA_MODEL_RESIDENCY");
+             return !value || std::strcmp(value, "0") != 0;
+         }();
++        const bool cache_partition = retain_alignment && params.partition_file
++            && can_cache_partition(*aln, plan, states, categories);
++        auto &context = partition_context(aln, cache_partition);
++        selected = &context;
+         const auto current_epoch = alignment_epoch.load(std::memory_order_relaxed);
+         bool reusable = context.matches_alignment(aln, states, categories, current_epoch, retain_alignment)
+             && context.operations.size() == plan.operations.size() && context.lengths.size() == plan.lengths.size();
+@@ -491,7 +538,9 @@
+         }
+         return true;
+     } catch (const std::exception &error) {
+-        context.handle.reset();
++        if (selected) {
++            selected->handle.reset();
++        }
+         auto &stats = statistics();
+         if (stats.fallbacks.fetch_add(1, std::memory_order_relaxed) == 0) {
+             std::fprintf(stderr, "IQTREE_CUDA_FALLBACK %s\n", error.what());

@@ -1,0 +1,19 @@
+--- a/native/iqtree/gpu_bridge.cpp
++++ b/native/iqtree/gpu_bridge.cpp
+@@ -360,8 +360,14 @@
+             gamma[category] = rate->getRate(category);
+             mix[category] = rate->getProp(category);
+         }
+-        if (!context.matches_data(aln, frequencies, q, gamma, mix)
+-            || context.operations.size() != plan.operations.size()
++        const bool same_input = context.matches_data(aln, frequencies, q, gamma, mix);
++        const bool fixed_fit = params.fixed_branch_length == BRLEN_FIX
++            && model->getNDim() == 0 && rate->getNDim() == 0;
++        // Parameter perturbations in model fitting retain the reference CPU score.
++        if (site_log_likelihoods && !same_input && !fixed_fit) {
++            return false;
++        }
++        if (!same_input || context.operations.size() != plan.operations.size()
+             || context.lengths.size() != plan.lengths.size()) {
+             context.prepare(aln, model, plan, std::move(frequencies), std::move(q),
+                             std::move(gamma), std::move(mix));

@@ -1,0 +1,58 @@
+--- a/native/cuda_likelihood.cu
++++ b/native/cuda_likelihood.cu
+@@ -931,6 +931,14 @@
+     }
+ };
+ 
++bool retain_spectral_operands() {
++    static const bool enabled = [] {
++        const char *value = std::getenv("IQTREE_CUDA_THETA_RESIDENCY");
++        return !value || std::strcmp(value, "1") == 0;
++    }();
++    return enabled;
++}
++
+ thread_local std::unique_ptr<ThetaWorkspace> spectral_workspace;
+ 
+ struct ThetaRootWorkspace {
+@@ -1042,17 +1050,14 @@
+         auto &work = *spectral_workspace;
+         work.reserve(patterns, terms);
+         const auto stream = work.stream.value;
+-        static const bool keep_operands = [] {
+-            const char *value = std::getenv("IQTREE_CUDA_THETA_RESIDENCY");
+-            return value && std::strcmp(value, "1") == 0;
+-        }();
++        const bool keep_operands = retain_spectral_operands();
+         auto &operands = work.select_operands(theta, keep_operands);
+         const auto theta_size = std::size_t(patterns) * terms;
+         const bool uploaded_theta = operands.theta.upload(theta, theta_size, stream, keep_operands);
+         const bool uploaded_invariant = operands.invariant.upload(invariant, patterns, stream, keep_operands);
+         static const bool use_pinned = [] {
+             const char *value = std::getenv("IQTREE_CUDA_THETA_PINNED");
+-            return value && std::strcmp(value, "1") == 0;
++            return !value || std::strcmp(value, "1") == 0;
+         }();
+         const auto coefficient_count = std::size_t(3) * terms;
+         const auto bytes = std::size_t(patterns) * sizeof(double);
+@@ -1116,14 +1121,16 @@
+         auto &work = *spectral_workspace;
+         work.reserve(patterns, terms);
+         const auto stream = work.stream.value;
+-        work.theta.upload_slice(0, std::size_t(patterns) * terms, theta, stream);
++        const bool keep_operands = retain_spectral_operands();
++        auto &operands = work.select_operands(theta, keep_operands);
++        operands.theta.upload(theta, std::size_t(patterns) * terms, stream, keep_operands);
+         work.coefficients.upload_slice(0, terms, coefficients, stream);
+         constexpr int threads = 128;
+         const int blocks = (patterns - 1) / threads + 1;
+-        theta_likelihood_kernel<<<blocks, threads, 0, stream>>>(work.theta.get(), work.coefficients.get(),
+-            patterns, width, terms, fused != 0, work.first.get());
++        theta_likelihood_kernel<<<blocks, threads, 0, stream>>>(operands.theta.device.get(), work.coefficients.get(),
++            patterns, width, terms, fused != 0, work.results.get());
+         check(cudaGetLastError(), "launch spectral likelihood kernel");
+-        check(cudaMemcpyAsync(output, work.first.get(), std::size_t(patterns) * sizeof(double),
++        check(cudaMemcpyAsync(output, work.results.get(), std::size_t(patterns) * sizeof(double),
+                              cudaMemcpyDeviceToHost, stream), "download spectral likelihoods");
+         check(cudaStreamSynchronize(stream), "compute spectral likelihoods");
+         return 0;

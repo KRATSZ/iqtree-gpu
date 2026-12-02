@@ -1,0 +1,548 @@
+--- a/tree/gpu/cuda_likelihood.cu
++++ b/tree/gpu/cuda_likelihood.cu
+@@ -1574,18 +1574,19 @@
+ namespace {
+ 
+ template<class T>
+-T *resident_slice(const T *begin, std::size_t capacity, T *device, const T *host,
++T *resident_slice(const T *base, std::size_t capacity, T *device, const T *host,
++                  std::size_t global_stride, std::size_t shard_begin, std::size_t shard_stride,
+                   std::size_t count) {
+-    if (!host)
+-        throw std::invalid_argument("Missing resident half-edge");
+-    const auto base = reinterpret_cast<std::uintptr_t>(begin);
++    const auto first = reinterpret_cast<std::uintptr_t>(base);
+     const auto address = reinterpret_cast<std::uintptr_t>(host);
+-    if (address < base || (address - base) % sizeof(T))
+-        throw std::out_of_range("Address is outside resident likelihood slots");
+-    const std::size_t offset = (address - base) / sizeof(T);
+-    if (offset > capacity || count > capacity - offset)
+-        throw std::out_of_range("Resident likelihood slot exceeds its allocation");
+-    return device + offset;
++    if (!host || address < first || (address - first) % sizeof(T))
++        throw std::out_of_range("Invalid resident likelihood slot address");
++    const std::size_t index = (address - first) / sizeof(T);
++    const std::size_t offset = index % global_stride;
++    if (index >= capacity || offset < shard_begin || offset - shard_begin >= shard_stride
++        || count > shard_stride - (offset - shard_begin))
++        throw std::out_of_range("Resident likelihood access crosses its shard");
++    return device + (index / global_stride) * shard_stride + (offset - shard_begin);
+ }
+ 
+ struct ResidentInput {
+@@ -1601,11 +1602,12 @@
+     }
+ };
+ 
++// One owner per contiguous group of the canonical SIMD packets.
+ struct ResidentFit {
+     const double *host_partials;
+     const std::uint16_t *host_scales;
+     std::size_t partial_count, scale_count;
+-    int stride, patterns, categories, tips;
++    int global_stride, begin, stride, patterns, categories, tips, device;
+     DeviceStream setup;
+     DeviceBuffer<double> partials, theta, log_sites;
+     DeviceBuffer<std::uint16_t> scales, theta_scales;
+@@ -1613,30 +1615,53 @@
+     ResidentInput inverse, tip_values, weights, invariant;
+ 
+     ResidentFit(const double *hp, std::size_t pc, const std::uint16_t *hs, std::size_t sc,
+-                int stride, int patterns, int categories, int tips, const int *states)
++                int global_size, int begin, int end, int patterns, int categories, int tips,
++                const int *states, int ordinal)
+         : host_partials(hp), host_scales(hs), partial_count(pc), scale_count(sc),
+-          stride(stride), patterns(patterns), categories(categories), tips(tips) {
+-        partials.allocate(pc);
+-        scales.allocate(sc);
+-        theta.allocate(std::size_t(stride) * categories * mixture_states);
++          global_stride(global_size), begin(begin), stride(end - begin),
++          patterns(std::min(end, patterns) - begin), categories(categories), tips(tips) {
++        check(cudaGetDevice(&device), "get resident shard device");
++        const auto partial_bytes = pc / global_stride * stride * sizeof(double);
++        const auto scale_bytes = sc / global_stride * stride * sizeof(std::uint16_t);
++        const auto theta_bytes = std::size_t(stride) * terms() * sizeof(double);
++        const auto tip_bytes = std::size_t(tips) * stride * sizeof(int);
++        // Count both invariant/weight vectors, theta scale and log-site staging.
++        const auto site_bytes = std::size_t(stride) * (3 * sizeof(double) + sizeof(std::uint16_t));
++        partials.allocate(partial_bytes / sizeof(double));
++        scales.allocate(scale_bytes / sizeof(std::uint16_t));
++        theta.allocate(theta_bytes / sizeof(double));
+         theta_scales.allocate(stride);
+         log_sites.allocate(stride);
+-        tip_states.allocate(std::size_t(tips) * stride);
+-        tip_states.upload(states, setup.value);
+-        check(cudaStreamSynchronize(setup.value), "upload fixed-fit tip states");
+-        std::fprintf(stderr, "IQTREE_RESIDENT_FIT partial_bytes=%zu scale_bytes=%zu theta_bytes=%zu\n",
+-                     pc * sizeof(double), sc * sizeof(std::uint16_t),
+-                     std::size_t(stride) * categories * mixture_states * sizeof(double));
++        tip_states.allocate(tip_bytes / sizeof(int));
++        if (stride == global_stride) {
++            tip_states.upload(states, setup.value);
++            check(cudaStreamSynchronize(setup.value), "upload fixed-fit tip states");
++        } else {
++            std::vector<int> shard_states(std::size_t(tips) * stride);
++            for (int tip = 0; tip < tips; ++tip) {
++                const auto *row = states + std::size_t(tip) * global_stride + begin;
++                std::memcpy(shard_states.data() + std::size_t(tip) * stride, row, stride * sizeof(int));
++            }
++            tip_states.upload(shard_states.data(), setup.value);
++            check(cudaStreamSynchronize(setup.value), "upload shard tip states");
++        }
++        std::fprintf(stderr,
++            "IQTREE_RESIDENT_SHARD id=%d device=%d begin=%d stride=%d patterns=%d slots=%zu "
++            "partial_bytes=%zu scale_bytes=%zu theta_bytes=%zu tip_bytes=%zu site_budget_bytes=%zu\n",
++            ordinal, device, begin, stride, this->patterns, pc / (std::size_t(global_stride) * terms()),
++            partial_bytes, scale_bytes, theta_bytes, tip_bytes, site_bytes);
+     }
+ 
+     double *partial(const double *host, int count) {
+         return resident_slice(host_partials, partial_count, partials.get(), host,
+-                              std::size_t(count) * terms());
++            std::size_t(global_stride) * terms(), std::size_t(begin) * terms(),
++            std::size_t(stride) * terms(), std::size_t(count) * terms());
+     }
+ 
+     std::uint16_t *scale(const std::uint16_t *host, int count) {
+         return resident_slice(host_scales, scale_count, scales.get(), host,
+-                              std::size_t(count) * categories);
++            std::size_t(global_stride) * categories, std::size_t(begin) * categories,
++            std::size_t(stride) * categories, std::size_t(count) * categories);
+     }
+ 
+     const int *tip(int id, int offset) const {
+@@ -1648,11 +1673,18 @@
+     int terms() const { return categories * mixture_states; }
+ };
+ 
+-std::unique_ptr<ResidentFit> resident_fit;
++struct ResidentLayout {
++    const double *host_partials;
++    int stride, patterns;
++    bool ordered;
++    std::vector<std::unique_ptr<ResidentFit>> shards;
++};
++
++std::unique_ptr<ResidentLayout> resident_fit;
+ 
+ struct ResidentPacket {
+     DeviceStream queue;
+-    MixtureBuffer<double> inputs[2], coefficients, first, second, totals;
++    MixtureBuffer<double> inputs[2], coefficients, first, second, totals, carry;
+ };
+ thread_local std::unique_ptr<ResidentPacket> resident_packet;
+ 
+@@ -1662,11 +1694,19 @@
+     return *resident_packet;
+ }
+ 
+-ResidentFit &get_resident_fit(int offset, int patterns, int width) {
++ResidentFit &get_resident_fit(int &offset, int patterns, int width) {
+     if (!resident_fit || offset < 0 || patterns <= 0 || offset > resident_fit->stride - patterns
+         || (width != 2 && width != 4 && width != 8) || offset % width || patterns % width)
+         throw std::invalid_argument("Invalid resident fixed-fit packet");
+-    return *resident_fit;
++    for (auto &fit : resident_fit->shards) {
++        if (offset >= fit->begin && offset - fit->begin < fit->stride) {
++            offset -= fit->begin;
++            if (patterns > fit->stride - offset)
++                break;
++            return *fit;
++        }
++    }
++    throw std::invalid_argument("Canonical packet crosses a resident shard");
+ }
+ 
+ template<class Operation>
+@@ -1765,14 +1805,19 @@
+ 
+ // Each lane accumulates the same ordered pattern subsequence as the host SIMD packet.
+ __global__ void resident_scalar_packet(const double *a, const double *b, const double *weights,
+-                                       int patterns, int width, bool fused, double *output) {
++                                       int patterns, int width, bool fused, double *output,
++                                       double *carry, bool finish) {
+     const int lane = threadIdx.x;
+     __shared__ double first[8], second[8];
+-    double x = 0.0, y = 0.0;
++    double x = carry ? carry[lane] : 0.0, y = 0.0;
+     for (int site = lane; site < patterns; site += width) {
+         x = theta_multiply_add(a[site], weights[site], x, fused);
+         if (b)
+             y = __dadd_rn(y, __dmul_rn(b[site], weights[site]));
++    }
++    if (!finish) {
++        carry[lane] = x;
++        return;
+     }
+     first[lane] = x;
+     second[lane] = y;
+@@ -1798,7 +1843,7 @@
+     packet.totals.reserve(count);
+     const int observed = std::max(0, std::min(patterns, fit.patterns - offset));
+     resident_scalar_packet<<<1, width, 0, stream>>>(first, second, fit.weights.device.get() + offset,
+-        observed, width, fused, packet.totals.get());
++        observed, width, fused, packet.totals.get(), nullptr, true);
+     check(cudaGetLastError(), "launch resident scalar reduction");
+     packet.totals.download(count, result, stream);
+     check(cudaStreamSynchronize(stream), "finish resident scalar reduction");
+@@ -1810,15 +1855,96 @@
+ 
+ } // namespace
+ 
++int iqgpu_resident_shard_count(int *count) {
++    return resident_call([&] {
++        *count = 0;
++        if (const char *setting = std::getenv("IQTREE_RESIDENT_SHARDS")) {
++            if (std::strcmp(setting, "1") && std::strcmp(setting, "2") && std::strcmp(setting, "4"))
++                throw std::invalid_argument("IQTREE_RESIDENT_SHARDS must be 1, 2 or 4");
++            *count = setting[0] - '0';
++        }
++    });
++}
++
++bool iqgpu_resident_ordered() {
++    return resident_fit && resident_fit->ordered;
++}
++
++int iqgpu_resident_plan_slots(int stride, int tips, int shards, int minimum, int *slots) {
++    return resident_call([&] {
++        if (stride <= 0 || tips <= 0 || minimum <= 0 || *slots < minimum)
++            throw std::invalid_argument("Invalid resident slot plan");
++        constexpr std::size_t mib = 1024 * 1024;
++        constexpr std::size_t terms_bytes = 240 * mixture_states * sizeof(double);
++        constexpr std::size_t slot_bytes = terms_bytes + 240 * sizeof(std::uint16_t);
++        const std::size_t base_per_pattern =
++            terms_bytes + tips * sizeof(int) + 3 * sizeof(double) + sizeof(std::uint16_t);
++        std::size_t free_device, total;
++        check(cudaMemGetInfo(&free_device, &total), "query resident CUDA memory");
++        std::size_t budget = free_device;
++        if (const char *setting = std::getenv("IQTREE_RESIDENT_DEVICE_BUDGET_MIB")) {
++            char *end;
++            const auto limit = std::strtoull(setting, &end, 10);
++            if (end == setting || *end || !limit || limit > std::numeric_limits<std::size_t>::max() / mib)
++                throw std::invalid_argument("IQTREE_RESIDENT_DEVICE_BUDGET_MIB must be a positive integer");
++            budget = std::min(budget, std::size_t(limit) * mib);
++        }
++        // Allow for CUDA allocation granularity, model tables and worker scratch.
++        const std::size_t reserve = (512 + 8 * std::size_t(shards)) * mib;
++        const std::size_t base = std::size_t(stride) * base_per_pattern;
++        const std::size_t minimum_bytes = base + reserve + std::size_t(minimum) * stride * slot_bytes;
++        if (budget < minimum_bytes) {
++            throw std::runtime_error("Resident shards need " + std::to_string(minimum_bytes)
++                + " device bytes for " + std::to_string(minimum) + " minimum slots with workspace; available budget "
++                + std::to_string(budget) + " bytes. Resident shards are simultaneously allocated.");
++        }
++        const int requested = *slots;
++        const auto fit_slots = (budget - base - reserve) / (std::size_t(stride) * slot_bytes);
++        *slots = std::min(std::size_t(requested), fit_slots);
++        std::fprintf(stderr,
++            "IQTREE_RESIDENT_PLAN free_bytes=%zu total_bytes=%zu budget_bytes=%zu reserve_bytes=%zu "
++            "stride=%d requested_slots=%d slots=%d minimum_slots=%d slot_bytes_per_pattern=%zu "
++            "base_bytes_per_pattern=%zu\n",
++            free_device, total, budget, reserve, stride, requested, *slots, minimum, slot_bytes,
++            base_per_pattern);
++    });
++}
++
+ int iqgpu_resident_bind(const double *partials, std::size_t partial_count,
+     const std::uint16_t *scales, std::size_t scale_count, int stride, int patterns,
+-    int categories, int tips, const int *tip_states) {
++    int categories, int tips, const int *tip_states, int shards, int packets,
++    const std::size_t *packet_bounds) {
+     return resident_call([&] {
+         if (resident_fit || !partials || !scales || !tip_states || categories != 240 || patterns <= 0
+-            || stride < patterns || tips <= 0)
++            || stride < patterns || tips <= 0 || (shards && (!packet_bounds || packets < shards)))
+             throw std::invalid_argument("Expected one safe C60+G4 tree with resident slots");
+-        resident_fit.reset(new ResidentFit(partials, partial_count, scales, scale_count, stride,
+-                                           patterns, categories, tips, tip_states));
++        const int count = std::max(1, shards);
++        std::unique_ptr<ResidentLayout> layout(new ResidentLayout{partials, stride, patterns, shards != 0, {}});
++        int begin = 0;
++        int first_packet = 0;
++        for (int index = 0; index < count; ++index) {
++            // With the slot count already sized to the device, persistent bytes are proportional
++            // to padded modes. Cut at a nearby canonical packet without splitting its reduction.
++            int end = stride;
++            const int remaining_shards = count - index;
++            if (remaining_shards > 1) {
++                const auto target = std::size_t(begin + (stride - begin) / remaining_shards);
++                const auto low = packet_bounds + first_packet + 1;
++                const auto high = packet_bounds + packets - remaining_shards + 2;
++                auto cut = std::lower_bound(low, high, target);
++                if (cut == high || (cut != low && target - cut[-1] <= *cut - target))
++                    --cut;
++                first_packet = cut - packet_bounds;
++                end = *cut;
++            }
++            // The last shard owns alignment padding beyond the last scoring packet.
++            if (end <= begin || (index + 1 < count && end >= patterns))
++                throw std::invalid_argument("Requested resident shards do not fit the canonical packets");
++            layout->shards.emplace_back(new ResidentFit(partials, partial_count, scales, scale_count,
++                stride, begin, end, patterns, categories, tips, tip_states, index));
++            begin = end;
++        }
++        resident_fit = std::move(layout);
+     });
+ }
+ 
+@@ -1832,12 +1958,15 @@
+     return resident_call([&] {
+         if (!resident_fit || patterns < resident_fit->patterns || patterns > resident_fit->stride)
+             throw std::invalid_argument("Resident fixed-fit input dimensions");
+-        const auto stream = resident_fit->setup.value;
+-        resident_fit->inverse.refresh(inverse, inverse_count, stream);
+-        resident_fit->tip_values.refresh(tip_values, tip_value_count, stream);
+-        resident_fit->weights.refresh(weights, patterns, stream);
+-        resident_fit->invariant.refresh(invariant, patterns, stream);
+-        check(cudaStreamSynchronize(stream), "refresh resident fixed-fit inputs");
++        for (auto &fit : resident_fit->shards) {
++            const auto stream = fit->setup.value;
++            const int count = std::min(fit->stride, patterns - fit->begin);
++            fit->inverse.refresh(inverse, inverse_count, stream);
++            fit->tip_values.refresh(tip_values, tip_value_count, stream);
++            fit->weights.refresh(weights + fit->begin, count, stream);
++            fit->invariant.refresh(invariant + fit->begin, count, stream);
++            check(cudaStreamSynchronize(stream), "refresh resident fixed-fit inputs");
++        }
+     });
+ }
+ 
+@@ -1953,21 +2082,39 @@
+ int iqgpu_resident_buffered(const double *coefficients, int offset, int patterns, int width,
+     int fused, double log_floor, double *score) {
+     return resident_call([&] {
+-        auto &fit = get_resident_fit(offset, patterns, width);
++        if (!resident_fit || offset != 0 || patterns < resident_fit->patterns || patterns > resident_fit->stride
++            || (width != 2 && width != 4 && width != 8) || patterns % width)
++            throw std::invalid_argument("Invalid resident buffered pattern count");
+         auto &packet = get_resident_packet();
+         auto stream = packet.queue.value;
+-        packet.coefficients.upload(fit.terms(), coefficients, stream);
++        auto &shards = resident_fit->shards;
++        packet.coefficients.upload(shards.front()->terms(), coefficients, stream);
+         packet.first.reserve(patterns);
+-        const int blocks = (patterns - 1) / mixture_threads + 1;
+-        theta_likelihood_kernel<<<blocks, mixture_threads, 0, stream>>>(
+-            fit.theta.get() + std::size_t(offset) * fit.terms(), packet.coefficients.get(),
+-            patterns, width, fit.terms(), fused != 0, packet.first.get());
+-        check(cudaGetLastError(), "launch resident buffered likelihood");
+-        auto *sites = fit.log_sites.get() + offset;
+-        resident_buffer_logs<<<blocks, mixture_threads, 0, stream>>>(packet.first.get(),
+-            fit.invariant.device.get() + offset, fit.theta_scales.get() + offset, patterns, log_floor, sites);
+-        check(cudaGetLastError(), "launch resident buffered logs");
+-        resident_reduce(fit, packet, sites, nullptr, offset, patterns, width, true, score);
++        if (shards.size() > 1) {
++            packet.carry.reserve(width);
++            check(cudaMemsetAsync(packet.carry.get(), 0, width * sizeof(double), stream),
++                  "zero ordered buffered accumulators");
++        }
++        packet.totals.reserve(1);
++        for (std::size_t index = 0; index < shards.size(); ++index) {
++            auto &fit = *shards[index];
++            const int count = std::min(fit.stride, patterns - fit.begin);
++            const int blocks = (count - 1) / mixture_threads + 1;
++            theta_likelihood_kernel<<<blocks, mixture_threads, 0, stream>>>(fit.theta.get(),
++                packet.coefficients.get(), count, width, fit.terms(), fused != 0, packet.first.get());
++            check(cudaGetLastError(), "launch resident buffered likelihood");
++            resident_buffer_logs<<<blocks, mixture_threads, 0, stream>>>(packet.first.get(),
++                fit.invariant.device.get(), fit.theta_scales.get(), count, log_floor, fit.log_sites.get());
++            check(cudaGetLastError(), "launch resident buffered logs");
++            resident_scalar_packet<<<1, width, 0, stream>>>(fit.log_sites.get(), nullptr, fit.weights.device.get(),
++                std::min(count, fit.patterns), width, true, packet.totals.get(),
++                shards.size() > 1 ? packet.carry.get() : nullptr, index + 1 == shards.size());
++            check(cudaGetLastError(), "launch ordered buffered scalar reduction");
++        }
++        packet.totals.download(1, score, stream);
++        check(cudaStreamSynchronize(stream), "finish resident buffered score");
++        if (!std::isfinite(*score))
++            throw std::runtime_error("Nonfinite resident buffered score");
+     });
+ }
+ 
+@@ -1975,7 +2122,12 @@
+     return resident_call([&] {
+         if (!resident_fit || patterns <= 0 || patterns > resident_fit->patterns)
+             throw std::invalid_argument("Invalid resident site likelihood request");
+-        check(cudaMemcpy(target, resident_fit->log_sites.get(), std::size_t(patterns) * sizeof(double),
+-                         cudaMemcpyDeviceToHost), "download requested resident site likelihoods");
++        for (const auto &fit : resident_fit->shards) {
++            const int count = std::max(0, std::min(fit->patterns, patterns - fit->begin));
++            if (count) {
++                check(cudaMemcpy(target + fit->begin, fit->log_sites.get(), std::size_t(count) * sizeof(double),
++                    cudaMemcpyDeviceToHost), "download requested shard site likelihoods");
++            }
++        }
+     });
+ }
+--- a/tree/gpu/likelihood_api.h
++++ b/tree/gpu/likelihood_api.h
+@@ -69,9 +69,13 @@
+ 
+ // One fixed-tree fit. Host partial pointers identify slots without reading their values.
+ extern "C" {
++int iqgpu_resident_shard_count(int *count);
++int iqgpu_resident_plan_slots(int stride, int tips, int shards, int minimum, int *slots);
++bool iqgpu_resident_ordered();
+ int iqgpu_resident_bind(const double *partials, std::size_t partial_count,
+     const std::uint16_t *scales, std::size_t scale_count, int stride, int patterns,
+-    int categories, int tips, const int *tip_states);
++    int categories, int tips, const int *tip_states, int shards, int packets,
++    const std::size_t *packet_bounds);
+ void iqgpu_resident_free(const double *partials);
+ int iqgpu_resident_prepare(const double *inverse, int inverse_count, const double *tip_values,
+     int tip_value_count, const double *weights, const double *invariant, int patterns);
+--- /dev/null
++++ b/tree/likelihood_packet_bounds.h
+@@ -0,0 +1,22 @@
++#pragma once
++
++#include <cstddef>
++#include <vector>
++
++// Keep packet boundaries shared between the SIMD kernels and the shard planner.
++inline void likelihoodPacketBounds(int threads, int packets, std::size_t elements,
++                                  std::size_t width, std::vector<std::size_t> &limits) {
++    auto align = [width](std::size_t size) { return (size + width - 1) / width * width; };
++    limits.reserve(packets + 1);
++    elements = align(elements);
++    std::size_t start = 0;
++    for (int wave = packets / threads; wave >= 1; --wave) {
++        const auto remaining = elements - start;
++        const auto stop = start + align(wave > 1 ? remaining * 3 / 4 : remaining);
++        for (int left = threads; left >= 1; --left) {
++            limits.push_back(start);
++            start += align((stop - start) / left);
++        }
++    }
++    limits.push_back(elements);
++}
+--- a/tree/phylokernelnew.h
++++ b/tree/phylokernelnew.h
+@@ -18,6 +18,7 @@
+ #endif
+ 
+ #include "phylotree.h"
++#include "likelihood_packet_bounds.h"
+ 
+ #ifdef _OPENMP
+ #include <omp.h>
+@@ -1118,27 +1119,8 @@
+ #ifndef KERNEL_FIX_STATES
+ template<class VectorClass>
+ inline void computeBounds(int threads, int packets, size_t elements, vector<size_t> &limits) {
+-    //It is assumed that threads divides packets evenly
+-    limits.reserve(packets+1);
+-    elements = roundUpToMultiple(elements, VectorClass::size());
+-    size_t block_start = 0;
+-    
+-    for (int wave = packets/threads; wave>=1; --wave) {
+-        size_t elementsThisWave = (elements-block_start);
+-        if (1<wave) {
+-            elementsThisWave = (elementsThisWave * 3) / 4;
+-        }
+-        elementsThisWave = roundUpToMultiple(elementsThisWave, VectorClass::size());
+-        size_t stopElementThisWave = block_start + elementsThisWave;
+-        for (int threads_to_go=threads; 1<=threads_to_go; --threads_to_go) {
+-            limits.push_back(block_start);
+-            size_t block_size = (stopElementThisWave - block_start)/threads_to_go;
+-            block_size = roundUpToMultiple(block_size, VectorClass::size());
+-            block_start += block_size;
+-        }
+-    }
+-    limits.push_back(elements);
+-    
++    likelihoodPacketBounds(threads, packets, elements, VectorClass::size(), limits);
++
+     if (limits.size() != packets+1) {
+         if (Params::getInstance().num_threads == 0)
+             outError("Too many threads may slow down analysis [-nt option]. Reduce threads");
+@@ -2503,6 +2485,12 @@
+         && branch_id >= 0 && branch_id < branchNum && iqtreeCudaMixtureSelected();
+     const auto packet_sites = use_mixture_packets ? iqgpu_mixture_sites : iqgpu_theta_sites;
+     const bool resident = iqtreeCudaResidentSelected();
++    const bool ordered_resident = resident && iqgpu_resident_ordered();
++    std::vector<double> packet_gradient, packet_curvature;
++    if (ordered_resident) {
++        packet_gradient.resize(num_packets);
++        packet_curvature.resize(num_packets);
++    }
+     if (resident) {
+         if (!use_mixture_packets || !SAFE_NUMERIC)
+             outError("Resident fixed fit requires safe mixture derivatives");
+@@ -2553,8 +2541,13 @@
+             iqtreeCudaResidentRequire(iqgpu_resident_derivatives(packet_coefficients.data(),
+                 int(ptn_lower), int(ptn_upper - ptn_lower), int(VectorClass::size()),
+                 sse >= LK_AVX_FMA, &gradient, &curvature));
+-            all_df += gradient;
+-            all_ddf += curvature;
++            if (ordered_resident) {
++                packet_gradient[packet_id] = gradient;
++                packet_curvature[packet_id] = curvature;
++            } else {
++                all_df += gradient;
++                all_ddf += curvature;
++            }
+             continue;
+         }
+         if ((use_cuda_packets || use_mixture_packets) && ptn_lower < ptn_upper && ptn_upper <= nptn) {
+@@ -2775,6 +2768,15 @@
+ 
+         } // else isMixlen()
+     } // FOR packet
++#ifdef IQTREE_CUDA_THETA
++    if (ordered_resident) {
++        // Shards own consecutive canonical packets. Never fold by worker completion order.
++        for (int packet_id = 0; packet_id < num_packets; ++packet_id) {
++            all_df += packet_gradient[packet_id];
++            all_ddf += packet_curvature[packet_id];
++        }
++    }
++#endif
+     gradient_vector[branch_id] = all_df;
+     hessian_diagonal[branch_id] = all_ddf;
+ 
+--- a/tree/phylotree.cpp
++++ b/tree/phylotree.cpp
+@@ -22,6 +22,7 @@
+ #include "phylotree.h"
+ #ifdef IQTREE_USE_CUDA
+ #include "gpu/gpu_bridge.h"
++#include "likelihood_packet_bounds.h"
+ #endif
+ #include "utils/starttree.h"
+ #include "utils/progress.h"  //for progress_display
+@@ -988,6 +989,24 @@
+     }
+ #ifdef IQTREE_USE_CUDA
+     const bool bind_resident = iqtreeCudaResidentSelected() && !central_partial_lh;
++    int shard_count = 0;
++    std::vector<std::size_t> packet_bounds;
++    if (bind_resident) {
++        iqtreeCudaResidentRequire(iqgpu_resident_shard_count(&shard_count));
++        if (shard_count) {
++            if (numStates != 20 || model->getNMixtures() != 60 || site_rate->getNRate() != 4
++                || params->lh_mem_save != LM_MEM_SAVE || !vector_size
++                || num_threads <= 0 || num_packets < shard_count || num_packets % num_threads) {
++                outError("Resident pattern shards require C60+G4 and memory-saving likelihood slots");
++            }
++            likelihoodPacketBounds(num_threads, num_packets, aln->size(), vector_size, packet_bounds);
++            const int minimum = std::min<int>(leafNum - 2, int(std::log2(leafNum) + 1.0));
++            int slots = max_lh_slots;
++            iqtreeCudaResidentRequire(iqgpu_resident_plan_slots(mem_size, aln->getNSeq(), shard_count,
++                                                               minimum, &slots));
++            max_lh_slots = slots;
++        }
++    }
+ #endif
+     int index, indexlh;
+     initializeAllPartialLh(index, indexlh);
+@@ -1010,7 +1029,7 @@
+         }
+         iqtreeCudaResidentRequire(iqgpu_resident_bind(central_partial_lh, max_lh_slots * block_size,
+             central_scale_num, max_lh_slots * mem_size * 240, mem_size, aln->size(), 240,
+-            aln->getNSeq(), states.data()));
++            aln->getNSeq(), states.data(), shard_count, num_packets, packet_bounds.data()));
+     }
+ #endif
+     if (params->lh_mem_save == LM_MEM_SAVE) {

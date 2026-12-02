@@ -1,0 +1,118 @@
+--- a/native/iqtree/gpu_bridge.cpp
++++ b/native/iqtree/gpu_bridge.cpp
+@@ -8,6 +8,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <limits>
++#include <list>
+ #include <memory>
+ #include <stdexcept>
+ #include <unordered_map>
+@@ -153,7 +154,6 @@
+     std::vector<double> lengths, frequencies, Q, rates, mixture;
+     std::vector<double> weights;
+     std::vector<const void *> pattern_states;
+-    bool cacheable_partition = false;
+     std::vector<PML::StateType> checked_states;
+     std::vector<std::uint64_t> checked_symbols;
+     std::unordered_map<double, std::vector<double>> transitions;
+@@ -351,16 +351,15 @@
+     }
+ };
+ 
+-// Bound each inactive context by a conservative estimate of its device buffers.
+-bool can_cache_partition(Alignment &aln, const BranchPlan &plan, int states, int categories) {
++// Estimate each partition's peak device allocation, including branch derivatives.
++double partition_workspace_bytes(Alignment &aln, const BranchPlan &plan, int states, int categories) {
+     static const bool enabled = [] {
+         const char *value = std::getenv("IQTREE_CUDA_PARTITION_RESIDENCY");
+         return !value || std::strcmp(value, "0") != 0;
+     }();
+     if (!enabled) {
+-        return false;
+-    }
+-    constexpr double max_retained_bytes = 32.0 * 1024 * 1024;
++        return 0;
++    }
+     const double operations = plan.operations.size();
+     const double patterns = aln.getNPattern();
+     const double tips = aln.getNSeq();
+@@ -368,29 +367,42 @@
+     // cached edge sides, rates, matrices, derivatives and DNA tip-pair tables.
+     const double pattern_values = tips + 4 + operations * states + categories * (2 * states + 1);
+     const double matrix_values = categories * ((plan.lengths.size() + 2.0) * states * states + 80 * operations);
+-    const double bytes = sizeof(double) * (patterns * pattern_values + matrix_values + states + categories)
+-                       + sizeof(IqGpuOperation) * operations;
+-    return bytes <= max_retained_bytes;
+-}
+-
+-Context &partition_context(Alignment *aln, bool cacheable) {
+-    thread_local Context active;
+-    thread_local Context inactive;
+-    if (!cacheable) {
+-        if (inactive.handle) {
+-            inactive = Context{};
+-        }
+-    } else if (active.alignment != aln) {
+-        if (!active.cacheable_partition) {
+-            active = Context{};
+-        }
+-        if (inactive.alignment != aln) {
+-            inactive = Context{};
+-        }
+-        std::swap(active, inactive);
+-    }
+-    active.cacheable_partition = cacheable;
+-    return active;
++    return sizeof(double) * (patterns * pattern_values + matrix_values + states + categories)
++           + sizeof(IqGpuOperation) * operations;
++}
++
++Context &branch_context(Alignment *aln, double estimate, int workers) {
++    struct Entry {
++        Context workspace;
++        std::size_t bytes = 0;
++    };
++    thread_local Context transient;
++    thread_local std::list<Entry> resident;
++    thread_local std::size_t reserved = 0;
++
++    // Divide the memory allowance among the search workers.
++    constexpr std::size_t cache_budget = 512 * 1024 * 1024;
++    const std::size_t budget = cache_budget / std::max(1, workers);
++    if (estimate <= 0 || estimate > budget) {
++        return transient;
++    }
++    const auto bytes = static_cast<std::size_t>(estimate);
++    auto entry = std::find_if(resident.begin(), resident.end(), [aln](const Entry &item) {
++        return item.workspace.alignment == aln;
++    });
++    if (entry == resident.end()) {
++        resident.emplace_front();
++    } else {
++        reserved -= entry->bytes;
++        resident.splice(resident.begin(), resident, entry);
++    }
++    while (reserved + bytes > budget) {
++        reserved -= resident.back().bytes;
++        resident.pop_back();
++    }
++    resident.front().bytes = bytes;
++    reserved += bytes;
++    return resident.front().workspace;
+ }
+ 
+ }  // namespace
+@@ -514,9 +526,9 @@
+             const char *value = std::getenv("IQTREE_CUDA_MODEL_RESIDENCY");
+             return !value || std::strcmp(value, "0") != 0;
+         }();
+-        const bool cache_partition = retain_alignment && params.partition_file
+-            && can_cache_partition(*aln, plan, states, categories);
+-        auto &context = partition_context(aln, cache_partition);
++        const double estimate = retain_alignment && params.partition_file
++            ? partition_workspace_bytes(*aln, plan, states, categories) : 0;
++        auto &context = branch_context(aln, estimate, params.num_threads);
+         selected = &context;
+         const auto current_epoch = alignment_epoch.load(std::memory_order_relaxed);
+         bool reusable = context.matches_alignment(aln, states, categories, current_epoch, retain_alignment)

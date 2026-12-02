@@ -1,0 +1,45 @@
+--- a/tree/phylokernelnew.h
++++ b/tree/phylokernelnew.h
+@@ -2473,7 +2473,10 @@
+         && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
+         && theta_all && G_matrix && gradient_vector && hessian_diagonal
+         && branch_id >= 0 && branch_id < branchNum && iqtreeCudaMixtureSelected();
+-    const auto packet_sites = use_mixture_packets ? iqgpu_mixture_sites : iqgpu_theta_sites;
++    std::unique_ptr<IqGpuMixtureThetaLease, decltype(&iqgpu_mixture_theta_release)> theta_resident(
++        use_mixture_packets ? iqgpu_mixture_theta_acquire(iqgpu_mixture_theta_epoch(this, !theta_computed),
++            theta_all, int(nptn), int(block), num_packets) : nullptr,
++        iqgpu_mixture_theta_release);
+     std::vector<double> packet_coefficients;
+     if (use_cuda_packets || use_mixture_packets) {
+         packet_coefficients.resize(3 * block);
+@@ -2517,9 +2520,14 @@
+             const auto packet_size = ptn_upper - ptn_lower;
+             curvatures.resize(packet_size);
+             double *site_gradient = G_matrix + g_index + ptn_lower;
+-            const int status = packet_sites(theta_all + ptn_lower * block, packet_coefficients.data(),
+-                ptn_invar + ptn_lower, int(packet_size), int(VectorClass::size()), int(block), sse >= LK_AVX_FMA,
+-                site_gradient, curvatures.data());
++            const auto *theta = theta_all + ptn_lower * block;
++            const auto *invariant = ptn_invar + ptn_lower;
++            const int status = use_mixture_packets
++                ? iqgpu_mixture_sites_resident(theta, packet_coefficients.data(), invariant, int(packet_size),
++                    int(VectorClass::size()), int(block), sse >= LK_AVX_FMA, site_gradient, curvatures.data(),
++                    theta_resident.get(), packet_id, int(ptn_lower))
++                : iqgpu_theta_sites(theta, packet_coefficients.data(), invariant, int(packet_size),
++                    int(VectorClass::size()), int(block), sse >= LK_AVX_FMA, site_gradient, curvatures.data());
+             if (use_mixture_packets && status != 0)
+                 iqtreeCudaMixtureRecord(IqGpuMixtureStage::derivatives, status);
+             if (status == 0) {
+--- a/tree/phylotree.cpp
++++ b/tree/phylotree.cpp
+@@ -2723,6 +2723,10 @@
+     double current_len = current_it->length;
+     double ferror, optx;
+     ASSERT(current_len >= 0.0);
++#ifdef IQTREE_USE_CUDA
++    const IqGpuMixtureThetaScope mixture_theta_scope(
++        model && model->getNMixtures() > 1 && iqtreeCudaMixtureSelected() ? this : nullptr);
++#endif
+     theta_computed = false;
+ //    mem_slots.cleanup();
+     if (optimize_by_newton) {

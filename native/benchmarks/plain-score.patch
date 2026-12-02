@@ -1,0 +1,80 @@
+--- a/native/apply_iqtree.py
++++ b/native/apply_iqtree.py
+@@ -82,6 +82,10 @@
+ #endif"""),
+     ], "iqtreeCudaInvalidate()")
+ 
++    insert(root / "tree/phylotree.cpp", [
++        ('        score = computeLikelihoodBranch(current_it, (PhyloNode*) current_it_back->node, save_log_value);', '#ifdef IQTREE_USE_CUDA\n    static const bool try_plain_scores = std::getenv("IQTREE_CUDA_PLAIN_SCORE") != nullptr;\n    bool plain_scored = false;\n    if (try_plain_scores && iqtreeCudaSelected() && params && params->dating_method.empty()\n        && save_log_value && !safe_numeric && current_it->lh_scale_factor == 0.0\n        && current_it_back->lh_scale_factor == 0.0) {\n        if (!central_partial_lh) {\n            initializeAllPartialLh();\n        }\n        IqGpuResult native{};\n        if (_pattern_lh && tryIqtreeCudaBranch(*this, current_it, (PhyloNode*)current_it_back->node,\n                                             native, _pattern_lh)) {\n            score = native.log_likelihood;\n            plain_scored = true;\n            if (std::getenv("IQTREE_CUDA_VERIFY_PLAIN_SCORE")) {\n                const auto patterns = aln->getNPattern();\n                const std::vector<double> gpu_patterns(_pattern_lh, _pattern_lh + patterns);\n                const double cpu_score = computeLikelihoodBranch(current_it, (PhyloNode*)current_it_back->node, true);\n                double site_error = 0.0;\n                for (size_t p = 0; p < patterns; ++p) {\n                    site_error = std::max(site_error, std::abs(gpu_patterns[p] - _pattern_lh[p]));\n                }\n                std::fprintf(stderr, "PLAIN_VALUE,%.17g,%.17g\\n", std::abs(cpu_score - score), site_error);\n                score = cpu_score;\n            }\n        }\n    }\n    if (!plain_scored)\n#endif\n        score = computeLikelihoodBranch(current_it, (PhyloNode*) current_it_back->node, save_log_value);'),
++    ], "try_plain_scores")
++
+     derv = "void PhyloTree::computeLikelihoodDerv(PhyloNeighbor *dad_branch, PhyloNode *dad, double *df, double *ddf) {"
+     from_buffer = "double PhyloTree::computeLikelihoodFromBuffer() {\n\tASSERT(current_it && current_it_back);"
+     branch_statistics = ""
+--- a/native/iqtree/gpu_bridge.h
++++ b/native/iqtree/gpu_bridge.h
+@@ -8,4 +8,5 @@
+ 
+ bool iqtreeCudaSelected();
+ void iqtreeCudaInvalidate();
+-bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result);
++bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad,
++                       IqGpuResult &result, double *site_log_likelihoods = nullptr);
+--- a/native/iqtree/gpu_bridge.cpp
++++ b/native/iqtree/gpu_bridge.cpp
+@@ -20,12 +20,13 @@
+ struct Statistics {
+     std::atomic<unsigned long> calls{0};
+     std::atomic<unsigned long> fallbacks{0};
++    std::atomic<unsigned long> plain_scores{0};
+     bool trace = std::getenv("IQTREE_CUDA_TRACE") != nullptr;
+ 
+     ~Statistics() {
+         if (trace) {
+-            std::fprintf(stderr, "IQTREE_CUDA_STATS derivative_calls=%lu fallback_errors=%lu\n",
+-                         calls.load(), fallbacks.load());
++            std::fprintf(stderr, "IQTREE_CUDA_STATS derivative_calls=%lu fallback_errors=%lu plain_scores=%lu\n",
++                         calls.load(), fallbacks.load(), plain_scores.load());
+         }
+     }
+ };
+@@ -259,6 +260,17 @@
+         handle = std::move(candidate);
+     }
+ 
++    IqGpuResult plain_score(ModelSubst *model, double length, double *site_log_likelihoods) {
++        const int stride = states * states;
++        for (int category = 0; category < categories; ++category) {
++            model->computeTransMatrix(length * rates[category], root_matrix.data() + category * stride);
++        }
++        check(iqgpu_set_matrix(handle.get(), lengths.size() - 1, root_matrix.data()));
++        IqGpuResult result{};
++        check(iqgpu_score(handle.get(), nullptr, nullptr, &result, site_log_likelihoods));
++        return result;
++    }
++
+     IqGpuResult derivatives(ModelSubst *model, double length) {
+         const int stride = states * states;
+         for (int c = 0; c < categories; ++c) {
+@@ -300,7 +312,8 @@
+     }
+ }
+ 
+-bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result) {
++bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad,
++                       IqGpuResult &result, double *site_log_likelihoods) {
+     if (!iqtreeCudaSelected() || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
+         return false;
+     }
+@@ -355,6 +368,11 @@
+         } else if (!context.matches_plan(plan)) {
+             context.replan(model, plan);
+         }
++        if (site_log_likelihoods) {
++            result = context.plain_score(model, edge->length, site_log_likelihoods);
++            statistics().plain_scores.fetch_add(1, std::memory_order_relaxed);
++            return true;
++        }
+         result = context.derivatives(model, edge->length);
+         auto &stats = statistics();
+         if (stats.calls.fetch_add(1, std::memory_order_relaxed) == 0) {

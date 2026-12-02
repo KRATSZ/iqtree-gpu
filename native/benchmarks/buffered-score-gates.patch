@@ -1,0 +1,51 @@
+--- a/native/apply_iqtree.py
++++ b/native/apply_iqtree.py
+@@ -126,13 +126,41 @@
+                     && std::none_of(side->scale_num, side->scale_num + aln->getNPattern(),
+                                     [](UBYTE scale) { return scale != 0; })));
+         };
+-        IqGpuResult gpu{};
+-        // An incomplete CPU subtree cache must be materialized by the ordinary branch evaluator.
+-        if (try_buffered_scores && params && params->dating_method.empty() && _pattern_lh && !safe_numeric
+-            && cpu_side_is_unscaled(current_it) && cpu_side_is_unscaled(current_it_back)
+-            && tryIqtreeCudaBranch(*this, current_it, (PhyloNode*)current_it_back->node, gpu, _pattern_lh)
+-            && std::isfinite(gpu.log_likelihood)) {
+-            return gpu.log_likelihood;
++        struct GateCounts {
++            unsigned long calls = 0, settings = 0, pattern_buffer = 0, ordinary_scaling = 0;
++            unsigned long left_ready = 0, right_ready = 0, both_ready = 0, accepted = 0;
++            ~GateCounts() {
++                std::fprintf(stderr, "BUFFERED_GATES,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\\n",
++                             calls, settings, pattern_buffer, ordinary_scaling,
++                             left_ready, right_ready, both_ready, accepted);
++            }
++        };
++        // This diagnostic is run with one IQ-TREE thread.
++        if (try_buffered_scores) {
++            static thread_local GateCounts gates;
++            ++gates.calls;
++            if (params && params->dating_method.empty()) {
++                ++gates.settings;
++                if (_pattern_lh) {
++                    ++gates.pattern_buffer;
++                    if (!safe_numeric) {
++                        ++gates.ordinary_scaling;
++                        const bool left = cpu_side_is_unscaled(current_it);
++                        const bool right = cpu_side_is_unscaled(current_it_back);
++                        gates.left_ready += left;
++                        gates.right_ready += right;
++                        if (left && right) {
++                            ++gates.both_ready;
++                            IqGpuResult gpu{};
++                            if (tryIqtreeCudaBranch(*this, current_it, (PhyloNode*)current_it_back->node,
++                                                   gpu, _pattern_lh) && std::isfinite(gpu.log_likelihood)) {
++                                ++gates.accepted;
++                                return gpu.log_likelihood;
++                            }
++                        }
++                    }
++                }
++            }
+         }
+         return (this->*computeLikelihoodBranchPointer)(current_it, (PhyloNode*)current_it_back->node, true);
+     }"""),

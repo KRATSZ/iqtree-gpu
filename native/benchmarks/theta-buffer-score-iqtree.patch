@@ -1,0 +1,60 @@
+--- a/tree/phylokernelnew.h
++++ b/tree/phylokernelnew.h
+@@ -1,5 +1,6 @@
+ #ifdef IQTREE_CUDA_THETA
+ #include "gpu/gpu_bridge.h"
++#include <cstring>
+ #endif
+ 
+ /*
+@@ -3420,6 +3421,24 @@
+         }
+     }
+ 
++#ifdef IQTREE_CUDA_THETA
++    std::vector<double> gpu_dot_products;
++    bool gpu_available = false;
++    bool verify_gpu = false;
++    if (!SITE_MODEL && nstates == 4 && ncat_mix == ncat && ncat <= 32
++        && model->getNMixtures() == 1 && !model->isSiteSpecificModel()
++        && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
++        && iqtreeCudaThetaScoreSelected()) {
++        gpu_dot_products.resize(nptn);
++        gpu_available = iqgpu_theta_likelihood(theta_all, val0, int(nptn), int(VectorClass::size()),
++            int(block), sse >= LK_AVX_FMA, gpu_dot_products.data()) == 0;
++        verify_gpu = iqtreeCudaVerifyThetaScore();
++        if (gpu_available) {
++            iqtreeCudaRecordThetaScore();
++        }
++    }
++#endif
++
+     double all_tree_lh(0.0), all_prob_const(0.0);
+     int nsize = nptn / VectorClass::size() + 1;
+     double* all_lh = new double[nsize];
+@@ -3449,7 +3468,24 @@
+                 theta += nstates;
+             }
+         } else {
+-            dotProductVec<VectorClass, double, FMA>(val0, theta, lh_ptn, block);
++#ifdef IQTREE_CUDA_THETA
++            if (gpu_available) {
++                lh_ptn.load(gpu_dot_products.data() + ptn);
++                if (verify_gpu) {
++                    VectorClass cpu_dot;
++                    dotProductVec<VectorClass, double, FMA>(val0, theta, cpu_dot, block);
++                    double cpu_values[VectorClass::size()];
++                    cpu_dot.store(cpu_values);
++                    if (std::memcmp(cpu_values, gpu_dot_products.data() + ptn, sizeof(cpu_values)) != 0) {
++                        iqtreeCudaThetaScoreMismatch();
++                        lh_ptn = cpu_dot;
++                    }
++                }
++            } else
++#endif
++            {
++                dotProductVec<VectorClass, double, FMA>(val0, theta, lh_ptn, block);
++            }
+         }
+ 
+         // Sum later to avoid underflow of invariant sites

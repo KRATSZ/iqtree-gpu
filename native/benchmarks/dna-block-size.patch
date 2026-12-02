@@ -1,0 +1,14 @@
+--- a/native/cuda_likelihood.cu
++++ b/native/cuda_likelihood.cu
+@@ -15,7 +15,10 @@
+ 
+ namespace {
+ 
+-constexpr int block_size = 64;
++#ifndef IQGPU_BLOCK_SIZE
++#define IQGPU_BLOCK_SIZE 64
++#endif
++constexpr int block_size = IQGPU_BLOCK_SIZE;
+ constexpr double scale_threshold = 1e-100;
+ thread_local std::string last_error;
+ 

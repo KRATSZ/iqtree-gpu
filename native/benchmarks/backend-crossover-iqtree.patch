@@ -1,0 +1,19 @@
+--- a/tree/phylotree.cpp
++++ b/tree/phylotree.cpp
+@@ -172,5 +172,8 @@
+ PhyloTree::PhyloTree(Alignment *aln) : MTree(), CheckpointFactory() {
+     init();
+     this->aln = aln;
++#ifdef IQTREE_USE_CUDA
++    iqtreeCudaConfigureAuto(aln);
++#endif
+ }
+ 
+@@ -394,6 +397,7 @@
+ #define FAST_NAME_CHECK 1
+ void PhyloTree::setAlignment(Alignment *alignment) {
+ #ifdef IQTREE_USE_CUDA
++    iqtreeCudaConfigureAuto(alignment);
+     iqtreeCudaInvalidate();
+ #endif
+     aln = alignment;

@@ -1,0 +1,12 @@
+--- a/native/iqtree/gpu_bridge.cpp
++++ b/native/iqtree/gpu_bridge.cpp
+@@ -305,7 +305,8 @@
+         return false;
+     }
+     const auto &params = Params::getInstance();
+-    if (params.partition_file && params.partition_type != BRLEN_OPTIMIZE) {
++    if (params.partition_file && params.partition_type != BRLEN_OPTIMIZE
++        && params.partition_type != BRLEN_FIX) {
+         static const bool experimental = [] {
+             const char *value = std::getenv("IQTREE_CUDA_LINKED_PARTITIONS");
+             return value && std::strcmp(value, "1") == 0;

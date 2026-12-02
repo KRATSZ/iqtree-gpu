@@ -1,0 +1,142 @@
+--- a/native/cuda_likelihood.cu
++++ b/native/cuda_likelihood.cu
+@@ -107,6 +107,8 @@
+     bool reuse_root_sides;
+     double *site_log_likelihoods;
+     IqGpuResult *blocks;
++    const double *dna_tip_pairs;
++    const double *dna_tip_pair_scales;
+ };
+ 
+ template<int states>
+@@ -215,8 +217,52 @@
+     }
+ };
+ 
++__global__ void prepare_dna_tip_pairs(DeviceInput in, double *table, double *scales) {
++    const auto combination = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (combination >= std::size_t(in.operation_count - 1) * in.categories * 16) {
++        return;
++    }
++    const int step = combination / (std::size_t(in.categories) * 16);
++    const auto &op = in.operations[step];
++    if (op.left >= 0 || op.right >= 0) {
++        return;
++    }
++    const int category = (combination / 16) % in.categories;
++    const int left_state = (combination / 4) % 4;
++    const int right_state = combination % 4;
++    const auto *left = matrix<4>(in, op.left_matrix, category);
++    const auto *right = matrix<4>(in, op.right_matrix, category);
++    double values[4];
++    double maximum = 0.0;
++    #pragma unroll
++    for (int state = 0; state < 4; ++state) {
++        values[state] = left[state * 4 + left_state] * right[state * 4 + right_state];
++        maximum = fmax(values[state], maximum);
++    }
++    const bool normalize = maximum > 0.0 && maximum < scale_threshold;
++    #pragma unroll
++    for (int state = 0; state < 4; ++state) {
++        table[combination * 4 + state] = normalize ? values[state] / maximum : values[state];
++    }
++    scales[combination] = normalize ? log(maximum) : 0.0;
++}
++
+ template<int states>
+-__device__ double prune(const DeviceInput &in, const IqGpuOperation &op, int category, int pattern) {
++__device__ double prune(const DeviceInput &in, const IqGpuOperation &op, int step, int category, int pattern) {
++    if (states == 4 && in.dna_tip_pairs && op.left < 0 && op.right < 0) {
++        const unsigned left = tip_mask<states>(in, op.left, pattern);
++        const unsigned right = tip_mask<states>(in, op.right, pattern);
++        if (left && right && (left & (left - 1)) == 0 && (right & (right - 1)) == 0) {
++            const auto combination = (std::size_t(step) * in.categories + category) * 16
++                + (__ffs(left) - 1) * 4 + __ffs(right) - 1;
++            const auto *cached = in.dna_tip_pairs + combination * 4;
++            #pragma unroll
++            for (int state = 0; state < states; ++state) {
++                *partial<states>(in, op.destination, state, pattern) = cached[state];
++            }
++            return in.dna_tip_pair_scales[combination];
++        }
++    }
+     const double *left = matrix<states>(in, op.left_matrix, category);
+     const double *right = matrix<states>(in, op.right_matrix, category);
+     double maximum = 0.0;
+@@ -274,7 +320,7 @@
+         log_scale = in.cached_scale[scale_index];
+     } else {
+         for (int step = 0; step < in.operation_count - 1; ++step) {
+-            log_scale += prune<states>(in, in.operations[step], category, pattern);
++            log_scale += prune<states>(in, in.operations[step], step, category, pattern);
+         }
+         if (derivatives) {
+             in.cached_scale[scale_index] = log_scale;
+@@ -463,12 +509,13 @@
+     DeviceBuffer<double> cached_left, cached_right, cached_scale;
+     DeviceBuffer<IqGpuResult> blocks;
+     DeviceBuffer<CategoryScore> category_scores;
+-    DeviceBuffer<double> category_scratch;
++    DeviceBuffer<double> category_scratch, dna_tip_pairs, dna_tip_pair_scales;
+     std::vector<IqGpuResult> totals;
+     int parallel_slots = 0;
+     bool has_matrices = false;
+     bool has_derivatives = false;
+     bool sides_cached = false;
++    bool dna_tip_pairs_current = false;
+ 
+     Context(int state_count, int categories, int patterns_, int tip_count, int slot_count,
+             int matrix_count, const IqGpuOperation *ops, int op_count, const std::uint64_t *tip_masks,
+@@ -514,7 +561,7 @@
+         check(cudaStreamSynchronize(stream.value), "finish likelihood setup");
+         in = {categories, patterns, op_count, operations.get(), device_tips, weights.get(),
+               frequencies.get(), cat_weights.get(), matrices.get(), nullptr, nullptr,
+-              partials.get(), nullptr, nullptr, nullptr, false, nullptr, blocks.get()};
++              partials.get(), nullptr, nullptr, nullptr, false, nullptr, blocks.get(), nullptr, nullptr};
+     }
+ 
+     void set_plan(int slots, const IqGpuOperation *ops, int operation_count) {
+@@ -523,6 +570,7 @@
+         }
+         has_matrices = false;
+         sides_cached = false;
++        dna_tip_pairs_current = false;
+         if (slots > allocated_slots) {
+             partials.allocate(std::size_t(slots) * states * patterns);
+             in.partials = partials.get();
+@@ -538,6 +586,19 @@
+             throw std::invalid_argument("Likelihood matrices or derivative pair missing");
+         }
+         const bool derivatives = d1 != nullptr;
++        if (states == 4 && in.operation_count > 1 && !dna_tip_pairs_current) {
++            const auto combinations = std::size_t(in.operation_count - 1) * in.categories * 16;
++            if (!dna_tip_pairs.get()) {
++                dna_tip_pair_scales.allocate(combinations);
++                dna_tip_pairs.allocate(combinations * 4);
++                in.dna_tip_pair_scales = dna_tip_pair_scales.get();
++                in.dna_tip_pairs = dna_tip_pairs.get();
++            }
++            prepare_dna_tip_pairs<<<(combinations + 127) / 128, 128, 0, stream.value>>>(
++                in, dna_tip_pairs.get(), dna_tip_pair_scales.get());
++            check(cudaGetLastError(), "prepare DNA tip-pair likelihoods");
++            dna_tip_pairs_current = true;
++        }
+         if (derivatives && !has_derivatives) {
+             const auto count = std::size_t(in.categories) * states * states;
+             first.allocate(count);
+@@ -650,6 +711,7 @@
+         auto &context = *static_cast<Context *>(handle);
+         context.has_matrices = false;
+         context.sides_cached = false;
++        context.dna_tip_pairs_current = false;
+         context.matrices.upload(matrices, context.stream.value);
+         check(cudaStreamSynchronize(context.stream.value), "finish matrix upload");
+         context.has_matrices = true;
+@@ -670,6 +732,7 @@
+         const auto count = std::size_t(context.in.categories) * context.states * context.states;
+         if (index != context.focal_matrix) {
+             context.sides_cached = false;
++            context.dna_tip_pairs_current = false;
+         }
+         context.matrices.upload_slice(index * count, count, matrix, context.stream.value);
+         check(cudaStreamSynchronize(context.stream.value), "finish focal matrix upload");

@@ -1,0 +1,60 @@
+--- a/tree/phylokernelnew.h
++++ b/tree/phylokernelnew.h
+@@ -2417,6 +2417,21 @@
+     }
+ #endif
+ 
++#ifdef IQTREE_CUDA_THETA
++    const bool use_cuda_packets = !SITE_MODEL && !SAFE_NUMERIC && nstates == 4 && ncat_mix == ncat
++        && ncat <= 32 && !isMixlen() && model->getNMixtures() == 1 && !model->isSiteSpecificModel()
++        && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
++        && num_packets > 1 && theta_all && G_matrix && gradient_vector && hessian_diagonal
++        && branch_id >= 0 && branch_id < branchNum && iqtreeCudaThetaSelected(this);
++    std::vector<double> packet_coefficients;
++    if (use_cuda_packets) {
++        packet_coefficients.resize(3 * block);
++        std::copy(val0, val0 + block, packet_coefficients.begin());
++        std::copy(val1, val1 + block, packet_coefficients.begin() + block);
++        std::copy(val2, val2 + block, packet_coefficients.begin() + 2 * block);
++    }
++#endif
++
+     VectorClass *all_dfvec = nullptr;
+     VectorClass *all_ddfvec = nullptr;
+     size_t nmixlen = getNMixlen(), nmixlen2 = nmixlen*nmixlen;
+@@ -2444,6 +2459,35 @@
+             computeLikelihoodBufferGenericSIMD<VectorClass, SAFE_NUMERIC, FMA, SITE_MODEL>(dad_branch, dad, ptn_lower, ptn_upper, packet_id);
+ #endif
+         }
++
++#ifdef IQTREE_CUDA_THETA
++        if (use_cuda_packets && ptn_lower < ptn_upper && ptn_upper <= nptn) {
++            static thread_local std::vector<double> curvatures;
++            const auto packet_size = ptn_upper - ptn_lower;
++            curvatures.resize(packet_size);
++            double *site_gradient = G_matrix + g_index + ptn_lower;
++            const int status = iqgpu_theta_sites(theta_all + ptn_lower * block, packet_coefficients.data(),
++                ptn_invar + ptn_lower, int(packet_size), int(VectorClass::size()), int(block), sse >= LK_AVX_FMA,
++                site_gradient, curvatures.data());
++            if (status == 0) {
++                VectorClass first(0.0), second(0.0);
++                for (size_t ptn = ptn_lower; ptn < ptn_upper && ptn < orig_nptn; ptn += VectorClass::size()) {
++                    const auto offset = ptn - ptn_lower;
++                    const VectorClass weights = VectorClass().load_a(ptn_freq + ptn);
++                    first = mul_add(VectorClass().load_a(site_gradient + offset), weights, first);
++                    second += VectorClass().load(curvatures.data() + offset) * weights;
++                }
++                const double gradient = horizontal_add(first);
++                const double curvature = horizontal_add(second);
++                if (std::isfinite(gradient) && std::isfinite(curvature)) {
++                    all_df += gradient;
++                    all_ddf += curvature;
++                    iqtreeCudaRecordThetaPacket();
++                    continue;
++                }
++            }
++        }
++#endif
+ 
+         if (isMixlen()) {
+             // mixed branch length model

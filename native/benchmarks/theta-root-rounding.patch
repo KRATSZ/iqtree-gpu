@@ -1,0 +1,60 @@
+--- a/native/cuda_likelihood.cu
++++ b/native/cuda_likelihood.cu
+@@ -877,7 +877,7 @@
+ 
+ template<bool leaf>
+ __global__ void theta_root_categories_kernel(const double *first, const double *second,
+-    const double *coefficients, const int *states, int patterns, int width, int categories, double *output) {
++    const double *coefficients, const int *states, int patterns, int width, int categories, bool fuse_leaf, double *output) {
+     const int pattern = blockIdx.x * blockDim.x + threadIdx.x;
+     if (pattern >= patterns) {
+         return;
+@@ -895,8 +895,12 @@
+             const double product = __dmul_rn(values[i], a[i * width]);
+             products[i] = leaf ? product : __dmul_rn(product, b[i * width]);
+         }
+-        output[base + category * width + lane] = __dadd_rn(
+-            __dadd_rn(products[0], products[1]), __dadd_rn(products[2], products[3]));
++        // The AVX/FMA CPU leaf expression contracts the second term of each pair.
++        const double low = leaf && fuse_leaf ? __fma_rn(values[1], a[width], products[0])
++                                            : __dadd_rn(products[0], products[1]);
++        const double high = leaf && fuse_leaf ? __fma_rn(values[3], a[3 * width], products[2])
++                                             : __dadd_rn(products[2], products[3]);
++        output[base + category * width + lane] = __dadd_rn(low, high);
+         values += 4;
+         a += 4 * width;
+         if (!leaf) {
+@@ -982,7 +986,7 @@
+ }
+ 
+ int iqgpu_theta_root_categories(const double *first, const double *second, const double *coefficients,
+-    const int *states, int state_count, int patterns, int width, int categories, double *output) {
++    const int *states, int state_count, int patterns, int width, int categories, int fuse_leaf, double *output) {
+     try {
+         if (!first || !coefficients || !output || patterns <= 0
+             || (width != 1 && width != 2 && width != 4 && width != 8)
+@@ -1012,11 +1016,11 @@
+         if (states) {
+             work.states.upload_slice(0, patterns, states, stream);
+             theta_root_categories_kernel<true><<<blocks, threads, 0, stream>>>(work.first.get(), nullptr,
+-                work.coefficients.get(), work.states.get(), patterns, width, categories, work.category_likelihoods.get());
++                work.coefficients.get(), work.states.get(), patterns, width, categories, fuse_leaf != 0, work.category_likelihoods.get());
+         } else {
+             work.second.upload_slice(0, results * 4, second, stream);
+             theta_root_categories_kernel<false><<<blocks, threads, 0, stream>>>(work.first.get(), work.second.get(),
+-                work.coefficients.get(), nullptr, patterns, width, categories, work.category_likelihoods.get());
++                work.coefficients.get(), nullptr, patterns, width, categories, false, work.category_likelihoods.get());
+         }
+         check(cudaGetLastError(), "launch root category likelihood kernel");
+         check(cudaMemcpyAsync(output, work.category_likelihoods.get(), results * sizeof(double),
+--- a/native/likelihood_api.h
++++ b/native/likelihood_api.h
+@@ -37,7 +37,7 @@
+                            int terms, int fused, double *output);
+ // DNA state dot products for each rate category, in IQ-TREE 3 SIMD order.
+ int iqgpu_theta_root_categories(const double *first, const double *second, const double *coefficients,
+-    const int *states, int state_count, int patterns, int width, int categories, double *output);
++    const int *states, int state_count, int patterns, int width, int categories, int fuse_leaf, double *output);
+ const char *iqgpu_error();
+ void iqgpu_destroy(void *context);
+ }

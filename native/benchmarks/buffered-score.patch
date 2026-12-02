@@ -1,0 +1,255 @@
+--- a/native/cuda_likelihood.cu
++++ b/native/cuda_likelihood.cu
+@@ -270,7 +270,7 @@
+     double log_scale = 0.0;
+     const auto scale_index = std::size_t(category) * in.patterns + pattern;
+     const auto cache_start = std::size_t(category) * states * in.patterns + pattern;
+-    if (derivatives && in.reuse_root_sides) {
++    if (in.reuse_root_sides) {
+         log_scale = in.cached_scale[scale_index];
+     } else {
+         for (int step = 0; step < in.operation_count - 1; ++step) {
+@@ -287,7 +287,7 @@
+     for (int state = 0; state < states; ++state) {
+         const auto cache_index = cache_start + std::size_t(state) * in.patterns;
+         double left_value;
+-        if (derivatives && in.reuse_root_sides) {
++        if (in.reuse_root_sides) {
+             left_value = in.cached_left[cache_index];
+         } else {
+             left_value = in.frequencies[state]
+@@ -301,15 +301,17 @@
+         }
+         double value;
+         double d1 = 0.0, d2 = 0.0;
+-        if (derivatives && in.reuse_root_sides && root.right >= 0) {
++        if (in.reuse_root_sides && root.right >= 0) {
+             const int row = (category * states + state) * states;
+             value = 0.0;
+             #pragma unroll
+             for (int entry = 0; entry < states; ++entry) {
+                 const double rhs = in.cached_right[cache_start + std::size_t(entry) * in.patterns];
+                 value = fma(right[state * states + entry], rhs, value);
+-                d1 = fma(in.first[row + entry], rhs, d1);
+-                d2 = fma(in.second[row + entry], rhs, d2);
++                if (derivatives) {
++                    d1 = fma(in.first[row + entry], rhs, d1);
++                    d2 = fma(in.second[row + entry], rhs, d2);
++                }
+             }
+         } else {
+             value = transform<states>(in, root.right, right + state * states, pattern);
+@@ -533,7 +535,8 @@
+         focal_matrix = ops[operation_count - 1].right_matrix;
+     }
+ 
+-    void score(const double *d1, const double *d2, IqGpuResult &out, double *site) {
++    void score(const double *d1, const double *d2, IqGpuResult &out, double *site,
++               bool buffered_score = false) {
+         if (!has_matrices || (d1 == nullptr) != (d2 == nullptr)) {
+             throw std::invalid_argument("Likelihood matrices or derivative pair missing");
+         }
+@@ -561,8 +564,8 @@
+             site_lh.allocate(patterns);
+         }
+         in.site_log_likelihoods = site ? site_lh.get() : nullptr;
+-        in.reuse_root_sides = sides_cached;
+-        if (!derivatives && states != 61 && in.categories > 1 && allocated_slots > 0
++        in.reuse_root_sides = sides_cached && (derivatives || buffered_score);
++        if (!derivatives && !buffered_score && states != 61 && in.categories > 1 && allocated_slots > 0
+             && std::getenv("IQGPU_PARALLEL_CATEGORIES")) {
+             if (!category_scores.get()) {
+                 category_scores.allocate(std::size_t(in.categories) * patterns);
+@@ -691,5 +694,22 @@
+     }
+ }
+ 
++int iqgpu_score_cached_edge(void *handle, const double *focal, IqGpuResult *result, double *site) {
++    auto &context = *static_cast<Context *>(handle);
++    try {
++        if (!context.has_matrices || !context.sides_cached || !focal || !result || !site) {
++            throw std::invalid_argument("The focal edge and its resident likelihoods are required");
++        }
++        const auto count = std::size_t(context.in.categories) * context.states * context.states;
++        context.matrices.upload_slice(context.focal_matrix * count, count, focal, context.stream.value);
++        context.score(nullptr, nullptr, *result, site, true);
++        return 0;
++    } catch (const std::exception &error) {
++        cudaStreamSynchronize(context.stream.value);
++        last_error = error.what();
++        return -1;
++    }
++}
++
+ const char *iqgpu_error() { return last_error.c_str(); }
+ void iqgpu_destroy(void *handle) { delete static_cast<Context *>(handle); }
+--- a/native/likelihood_api.h
++++ b/native/likelihood_api.h
+@@ -29,6 +29,7 @@
+ int iqgpu_set_matrix(void *context, int index, const double *matrix);
+ int iqgpu_score(void *context, const double *first, const double *second,
+                 IqGpuResult *result, double *site_log_likelihoods);
++int iqgpu_score_cached_edge(void *context, const double *focal, IqGpuResult *result, double *site);
+ const char *iqgpu_error();
+ void iqgpu_destroy(void *context);
+ }
+--- a/native/iqtree/gpu_bridge.cpp
++++ b/native/iqtree/gpu_bridge.cpp
+@@ -20,12 +20,13 @@
+ struct Statistics {
+     std::atomic<unsigned long> calls{0};
+     std::atomic<unsigned long> fallbacks{0};
++    std::atomic<unsigned long> buffered_scores{0};
+     bool trace = std::getenv("IQTREE_CUDA_TRACE") != nullptr;
+ 
+     ~Statistics() {
+         if (trace) {
+-            std::fprintf(stderr, "IQTREE_CUDA_STATS derivative_calls=%lu fallback_errors=%lu\n",
+-                         calls.load(), fallbacks.load());
++            std::fprintf(stderr, "IQTREE_CUDA_STATS derivative_calls=%lu fallback_errors=%lu buffered_scores=%lu\n",
++                         calls.load(), fallbacks.load(), buffered_scores.load());
+         }
+     }
+ };
+@@ -259,6 +260,16 @@
+         handle = std::move(candidate);
+     }
+ 
++    IqGpuResult buffered_score(ModelSubst *model, double length, double *site_log_likelihoods) {
++        const int stride = states * states;
++        for (int category = 0; category < categories; ++category) {
++            model->computeTransMatrix(length * rates[category], root_matrix.data() + category * stride);
++        }
++        IqGpuResult result{};
++        check(iqgpu_score_cached_edge(handle.get(), root_matrix.data(), &result, site_log_likelihoods));
++        return result;
++    }
++
+     IqGpuResult derivatives(ModelSubst *model, double length) {
+         const int stride = states * states;
+         for (int c = 0; c < categories; ++c) {
+@@ -300,7 +311,8 @@
+     }
+ }
+ 
+-bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result) {
++bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad,
++                       IqGpuResult &result, double *site_log_likelihoods) {
+     if (!iqtreeCudaSelected() || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
+         return false;
+     }
+@@ -347,6 +359,14 @@
+             gamma[category] = rate->getRate(category);
+             mix[category] = rate->getProp(category);
+         }
++        if (site_log_likelihoods) {
++            if (!context.matches_data(aln, frequencies, q, gamma, mix) || !context.matches_plan(plan)) {
++                return false;
++            }
++            result = context.buffered_score(model, edge->length, site_log_likelihoods);
++            statistics().buffered_scores.fetch_add(1, std::memory_order_relaxed);
++            return true;
++        }
+         if (!context.matches_data(aln, frequencies, q, gamma, mix)
+             || context.operations.size() != plan.operations.size()
+             || context.lengths.size() != plan.lengths.size()) {
+--- a/native/iqtree/gpu_bridge.h
++++ b/native/iqtree/gpu_bridge.h
+@@ -8,4 +8,5 @@
+ 
+ bool iqtreeCudaSelected();
+ void iqtreeCudaInvalidate();
+-bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result);
++bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad,
++                       IqGpuResult &result, double *site_log_likelihoods = nullptr);
+--- a/native/apply_iqtree.py
++++ b/native/apply_iqtree.py
+@@ -115,6 +115,29 @@
+ #endif"""),
+     ], "tryIqtreeCudaBranch")
+ 
++    insert(root / "tree/phylotreesse.cpp", [
++        ("""    if (iqtreeCudaSelected() && !theta_computed) {
++        return (this->*computeLikelihoodBranchPointer)(current_it, (PhyloNode*)current_it_back->node, true);
++    }""", """    if (iqtreeCudaSelected() && !theta_computed) {
++        static const bool try_buffered_scores = std::getenv("IQTREE_CUDA_BUFFERED_SCORE") != nullptr;
++        auto cpu_side_is_unscaled = [this](PhyloNeighbor *side) {
++            return side->lh_scale_factor == 0.0 && (side->node->isLeaf()
++                || (side->partial_lh && (side->partial_lh_computed & 1) && side->scale_num
++                    && std::none_of(side->scale_num, side->scale_num + aln->getNPattern(),
++                                    [](UBYTE scale) { return scale != 0; })));
++        };
++        IqGpuResult gpu{};
++        // An incomplete CPU subtree cache must be materialized by the ordinary branch evaluator.
++        if (try_buffered_scores && params && params->dating_method.empty() && _pattern_lh && !safe_numeric
++            && cpu_side_is_unscaled(current_it) && cpu_side_is_unscaled(current_it_back)
++            && tryIqtreeCudaBranch(*this, current_it, (PhyloNode*)current_it_back->node, gpu, _pattern_lh)
++            && std::isfinite(gpu.log_likelihood)) {
++            return gpu.log_likelihood;
++        }
++        return (this->*computeLikelihoodBranchPointer)(current_it, (PhyloNode*)current_it_back->node, true);
++    }"""),
++    ], "try_buffered_scores")
++
+ 
+ if __name__ == "__main__":
+     main()
+--- a/native/test_score.py
++++ b/native/test_score.py
+@@ -2,6 +2,7 @@
+ """FP64 native GPU score, gradient and scaling checks."""
+ 
+ from io import StringIO
++import ctypes as ct
+ import math
+ import os
+ from pathlib import Path
+@@ -10,7 +11,7 @@
+ 
+ import numpy as np
+ 
+-from score import Likelihood, load_library, make_plan, marginal_derivatives
++from score import Likelihood, Result, load_library, pointer, make_plan, marginal_derivatives
+ from beagle_score import Operation, Phylo, gamma_rates, model, operations_for, transition_matrices
+ 
+ 
+@@ -98,6 +99,22 @@
+         with Likelihood(self.lib, np.ones((taxa, 1), dtype=np.uint64), np.ones(1), pi,
+                         np.full(2, 0.5), mixed_matrices, plan, slots) as context:
+             mixed = context.score(d1, np.zeros_like(d1))
++            cached_score = self.lib.iqgpu_score_cached_edge
++            real_ptr = ct.POINTER(ct.c_double)
++            cached_score.argtypes = [ct.c_void_p, real_ptr, ct.POINTER(Result), real_ptr]
++            cached_score.restype = ct.c_int
++            focal = mixed_matrices[plan[-1].right_matrix].copy()
++            updated_probabilities = np.array([0.28, 0.33])
++            focal[:] = ((1 - updated_probabilities) / 3)[:, None, None]
++            focal[:, :, 0] = updated_probabilities[:, None]
++            sites = np.empty(1)
++            cached = Result()
++            context.check(cached_score(context.handle, pointer(focal), ct.byref(cached), pointer(sites)))
++            revised = np.logaddexp(*((taxa - 1) * np.log(probabilities) + np.log(updated_probabilities) - math.log(2)))
++            self.assertAlmostEqual(cached.log_likelihood, revised, places=9)
++            np.testing.assert_allclose(sites, [revised], atol=1e-9, rtol=0)
++            context.update_matrix(plan[0].left_matrix, focal)
++            self.assertNotEqual(cached_score(context.handle, pointer(focal), ct.byref(cached), pointer(sites)), 0)
+         log_terms = taxa * np.log(probabilities) - math.log(2)
+         log_total = np.logaddexp(*log_terms)
+         expected_derivative = float(np.exp(log_terms - log_total) @ (slopes / probabilities))
+@@ -135,6 +152,16 @@
+             center, epsilon = 1.1, 1e-4
+             context.update_matrix(focal, matrices_at(center)[focal])
+             result = context.score(*marginal_derivatives(center, rates, sqrt_pi, eigenvalues, eigenvectors))
++            cached_score = self.lib.iqgpu_score_cached_edge
++            real_ptr = ct.POINTER(ct.c_double)
++            cached_score.argtypes = [ct.c_void_p, real_ptr, ct.POINTER(Result), real_ptr]
++            cached_score.restype = ct.c_int
++            at_updated = matrices_at(center + epsilon)[focal]
++            sites = np.empty(1)
++            cached = Result()
++            context.check(cached_score(context.handle, pointer(at_updated), ct.byref(cached), pointer(sites)))
++            self.assertAlmostEqual(cached.log_likelihood, direct(center + epsilon), places=12)
++            np.testing.assert_allclose(sites, [direct(center + epsilon)], atol=1e-12, rtol=0)
+         lower, middle, upper = direct(center - epsilon), direct(center), direct(center + epsilon)
+         self.assertAlmostEqual(result.log_likelihood, middle, places=12)
+         self.assertAlmostEqual(result.first, (upper - lower) / (2 * epsilon), places=7)

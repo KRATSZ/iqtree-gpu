@@ -1,0 +1,102 @@
+--- a/native/cuda_likelihood.cu
++++ b/native/cuda_likelihood.cu
+@@ -840,9 +840,41 @@
+     ResidentSpectralArray theta, invariant;
+ };
+ 
++class PinnedSpectralArray {
++public:
++    PinnedSpectralArray() = default;
++    PinnedSpectralArray(const PinnedSpectralArray &) = delete;
++    PinnedSpectralArray &operator=(const PinnedSpectralArray &) = delete;
++    ~PinnedSpectralArray() {
++        if (data_) {
++            cudaFreeHost(data_);
++        }
++    }
++
++    void reserve(std::size_t count) {
++        if (count <= capacity_) {
++            return;
++        }
++        double *replacement = nullptr;
++        check(cudaMallocHost(&replacement, count * sizeof(double)), "allocate pinned spectral workspace");
++        if (data_) {
++            cudaFreeHost(data_);
++        }
++        data_ = replacement;
++        capacity_ = count;
++    }
++
++    double *get() const { return data_; }
++
++private:
++    double *data_ = nullptr;
++    std::size_t capacity_ = 0;
++};
++
+ struct ThetaWorkspace {
+     DeviceStream stream;
+-    DeviceBuffer<double> coefficients, first, curvature;
++    DeviceBuffer<double> coefficients, results;
++    PinnedSpectralArray host_coefficients, host_results;
+     ResidentSpectralOperands operands[2];
+     int last_slot = 1;
+ 
+@@ -870,8 +902,7 @@
+             coefficient_capacity = 3 * terms;
+         }
+         if (patterns > pattern_capacity) {
+-            first.allocate(patterns);
+-            curvature.allocate(patterns);
++            results.allocate(2 * patterns);
+             pattern_capacity = patterns;
+         }
+     }
+@@ -903,18 +934,39 @@
+         const auto theta_size = std::size_t(patterns) * terms;
+         const bool uploaded_theta = operands.theta.upload(theta, theta_size, stream, keep_operands);
+         const bool uploaded_invariant = operands.invariant.upload(invariant, patterns, stream, keep_operands);
+-        work.coefficients.upload_slice(0, 3 * terms, coefficients, stream);
++        static const bool use_pinned = [] {
++            const char *value = std::getenv("IQTREE_CUDA_THETA_PINNED");
++            return value && std::strcmp(value, "1") == 0;
++        }();
++        const auto coefficient_count = std::size_t(3) * terms;
++        const auto bytes = std::size_t(patterns) * sizeof(double);
++        if (use_pinned) {
++            work.host_coefficients.reserve(coefficient_count);
++            work.host_results.reserve(std::size_t(2) * patterns);
++            std::memcpy(work.host_coefficients.get(), coefficients, coefficient_count * sizeof(double));
++            coefficients = work.host_coefficients.get();
++        }
++        work.coefficients.upload_slice(0, coefficient_count, coefficients, stream);
+         const int threads = 128;
+         const int blocks = (patterns - 1) / threads + 1;
+         theta_sites_kernel<<<blocks, threads, 0, stream>>>(operands.theta.device.get(), work.coefficients.get(),
+-            operands.invariant.device.get(), patterns, width, terms, fused != 0, work.first.get(), work.curvature.get());
++            operands.invariant.device.get(), patterns, width, terms, fused != 0,
++            work.results.get(), work.results.get() + patterns);
+         check(cudaGetLastError(), "launch spectral derivative kernel");
+-        const std::size_t bytes = std::size_t(patterns) * sizeof(double);
+-        check(cudaMemcpyAsync(first, work.first.get(), bytes, cudaMemcpyDeviceToHost, stream),
+-              "download spectral gradient");
+-        check(cudaMemcpyAsync(curvature, work.curvature.get(), bytes, cudaMemcpyDeviceToHost, stream),
+-              "download spectral curvature");
++        if (use_pinned) {
++            check(cudaMemcpyAsync(work.host_results.get(), work.results.get(), 2 * bytes,
++                                  cudaMemcpyDeviceToHost, stream), "download packed spectral derivatives");
++        } else {
++            check(cudaMemcpyAsync(first, work.results.get(), bytes, cudaMemcpyDeviceToHost, stream),
++                  "download spectral gradient");
++            check(cudaMemcpyAsync(curvature, work.results.get() + patterns, bytes, cudaMemcpyDeviceToHost, stream),
++                  "download spectral curvature");
++        }
+         check(cudaStreamSynchronize(stream), "compute spectral derivatives");
++        if (use_pinned) {
++            std::memcpy(first, work.host_results.get(), bytes);
++            std::memcpy(curvature, work.host_results.get() + patterns, bytes);
++        }
+         static const bool trace = std::getenv("IQTREE_CUDA_TRACE") != nullptr;
+         if (trace) {
+             auto &counters = spectral_transfer_counters();

@@ -1,0 +1,170 @@
+--- a/tree/phylokernelnew.h
++++ b/tree/phylokernelnew.h
+@@ -2843,6 +2843,13 @@
+     vector<size_t> limits;
+     computeBounds<VectorClass>(num_threads, num_packets, nptn, limits);
+ 
++#ifdef IQTREE_CUDA_THETA
++    const bool gpu_root = !SITE_MODEL && nstates == 4 && ncat_mix == ncat && ncat <= 32
++        && model->getNMixtures() == 1 && !model->isSiteSpecificModel() && ASC_type == ASC_NONE
++        && nptn <= std::size_t(std::numeric_limits<int>::max()) && iqtreeCudaThetaRootSelected();
++    const bool verify_root = gpu_root && iqtreeCudaVerifyThetaScore();
++#endif
++
+     if (dad->isLeaf()) {
+         // cout << "PhyloTree::computeLikelihoodBrachGenericSIMD dad->isLeaf()" << endl << flush;
+     	// special treatment for TIP-INTERNAL NODE case
+@@ -2915,6 +2922,23 @@
+             for (vector<TraversalInfo>::iterator it = traversal_info.begin(); it != traversal_info.end(); it++) {
+                 computePartialLikelihood(*it, ptn_lower, ptn_upper, packet_id);
+             }
++#ifdef IQTREE_CUDA_THETA
++            bool gpu_root_ready = false;
++            if (gpu_root && ptn_upper > ptn_lower) {
++                static thread_local std::vector<int> states;
++                states.resize(ptn_upper - ptn_lower);
++                for (size_t ptn = ptn_lower; ptn < ptn_upper; ++ptn) {
++                    states[ptn - ptn_lower] = ptn < orig_nptn
++                        ? (stateRow ? stateRow[ptn] : (aln->at(ptn))[dad->id]) : unknown;
++                }
++                gpu_root_ready = iqgpu_theta_root_categories(dad_branch->partial_lh + ptn_lower * block,
++                    nullptr, partial_lh_node, states.data(), int(unknown) + 1, int(states.size()),
++                    int(VectorClass::size()), int(ncat_mix), _pattern_lh_cat + ptn_lower * ncat_mix) == 0;
++                if (gpu_root_ready) {
++                    iqtreeCudaRecordThetaRoot(true);
++                }
++            }
++#endif
+             double *vec_tip = buffer_partial_lh_ptr + block*VectorClass::size() * packet_id;
+ 
+             for (size_t ptn = ptn_lower; ptn < ptn_upper; ptn+=VectorClass::size()) {
+@@ -2941,36 +2965,58 @@
+                         partial_lh_dad += nstates;
+                     }
+                 } else { // normal model
+-                    //load tip vector
+-                    for (size_t i = 0; i < VectorClass::size(); i++) {
+-                        int state;
+-                        if (ptn+i < orig_nptn) {
+-                            if (stateRow!=nullptr) {
+-                                state =  stateRow[ptn+i];
++#ifdef IQTREE_CUDA_THETA
++                    if (!gpu_root_ready || verify_root)
++#endif
++                    {
++                        //load tip vector
++                        for (size_t i = 0; i < VectorClass::size(); i++) {
++                            int state;
++                            if (ptn+i < orig_nptn) {
++                                if (stateRow!=nullptr) {
++                                    state =  stateRow[ptn+i];
++                                } else {
++                                    state = (aln->at(ptn+i))[dad->id];
++                                }
++                            } else if (ptn+i < max_orig_nptn) {
++                                state = unknown;
++                            } else if (ptn+i < nptn) {
++                                state = model_factory->unobserved_ptns[ptn+i-max_orig_nptn][dad->id];
+                             } else {
+-                                state = (aln->at(ptn+i))[dad->id];
++                                state = aln->STATE_UNKNOWN;
+                             }
+-                        } else if (ptn+i < max_orig_nptn) {
+-                            state = unknown;
+-                        } else if (ptn+i < nptn) {
+-                            state = model_factory->unobserved_ptns[ptn+i-max_orig_nptn][dad->id];
+-                        } else {
+-                            state = aln->STATE_UNKNOWN;
+-                        }
+-                        const double *lh_tip = partial_lh_node + block*state;
+-                        double *this_vec_tip = vec_tip+i;
+-                        for (size_t c = 0; c < block; c++) {
+-                            *this_vec_tip = lh_tip[c];
+-                            this_vec_tip += VectorClass::size();
++                            const double *lh_tip = partial_lh_node + block*state;
++                            double *this_vec_tip = vec_tip+i;
++                            for (size_t c = 0; c < block; c++) {
++                                *this_vec_tip = lh_tip[c];
++                                this_vec_tip += VectorClass::size();
++                            }
+                         }
+                     }
+                     // compute likelihood per category
+                     for (size_t c = 0; c < ncat_mix; c++) {
++#ifdef IQTREE_CUDA_THETA
++                        if (!gpu_root_ready || verify_root) {
++                            VectorClass expected;
++#else
++                        VectorClass &expected = lh_cat[c];
++#endif
+     #ifdef KERNEL_FIX_STATES
+-                        dotProductVec<VectorClass, VectorClass, nstates, FMA>(lh_node, partial_lh_dad, lh_cat[c]);
++                        dotProductVec<VectorClass, VectorClass, nstates, FMA>(lh_node, partial_lh_dad, expected);
+     #else
+-                        dotProductVec<VectorClass, VectorClass, FMA>(lh_node, partial_lh_dad, lh_cat[c], nstates);
++                        dotProductVec<VectorClass, VectorClass, FMA>(lh_node, partial_lh_dad, expected, nstates);
+     #endif
++#ifdef IQTREE_CUDA_THETA
++                            if (gpu_root_ready) {
++                                double reference[VectorClass::size()];
++                                expected.store(reference);
++                                if (std::memcmp(reference, &lh_cat[c], sizeof(reference)) != 0) {
++                                    iqtreeCudaThetaRootMismatch();
++                                }
++                            }
++                            lh_cat[c] = expected;
++                        }
++#endif
+                         if (!SAFE_NUMERIC)
+                             lh_ptn += lh_cat[c];
+                         lh_node += nstates;
+@@ -3079,6 +3125,18 @@
+             for (auto it = traversal_info.begin(); it != traversal_info.end(); it++) {
+                 computePartialLikelihood(*it, ptn_lower, ptn_upper, packet_id);
+             }
++
++#ifdef IQTREE_CUDA_THETA
++            bool gpu_root_ready = false;
++            if (gpu_root && ptn_upper > ptn_lower) {
++                gpu_root_ready = iqgpu_theta_root_categories(node_branch->partial_lh + ptn_lower * block,
++                    dad_branch->partial_lh + ptn_lower * block, val, nullptr, 0, int(ptn_upper - ptn_lower),
++                    int(VectorClass::size()), int(ncat_mix), _pattern_lh_cat + ptn_lower * ncat_mix) == 0;
++                if (gpu_root_ready) {
++                    iqtreeCudaRecordThetaRoot(false);
++                }
++            }
++#endif
+ 
+             VectorClass vc_tree_lh(0.0);
+             VectorClass vc_prob_const(0.0);
+@@ -3108,11 +3166,28 @@
+                 } else {
+                     double *val_tmp = val;
+                     for (size_t c = 0; c < ncat_mix; c++) {
++#ifdef IQTREE_CUDA_THETA
++                        if (!gpu_root_ready || verify_root) {
++                            VectorClass expected;
++#else
++                        VectorClass &expected = lh_cat[c];
++#endif
+     #ifdef KERNEL_FIX_STATES
+-                        dotProduct3Vec<VectorClass, double, nstates, FMA>(val_tmp, partial_lh_node, partial_lh_dad, lh_cat[c]);
++                        dotProduct3Vec<VectorClass, double, nstates, FMA>(val_tmp, partial_lh_node, partial_lh_dad, expected);
+     #else
+-                        dotProduct3Vec<VectorClass, double, FMA>(val_tmp, partial_lh_node, partial_lh_dad, lh_cat[c], nstates);
++                        dotProduct3Vec<VectorClass, double, FMA>(val_tmp, partial_lh_node, partial_lh_dad, expected, nstates);
+     #endif
++#ifdef IQTREE_CUDA_THETA
++                            if (gpu_root_ready) {
++                                double reference[VectorClass::size()];
++                                expected.store(reference);
++                                if (std::memcmp(reference, &lh_cat[c], sizeof(reference)) != 0) {
++                                    iqtreeCudaThetaRootMismatch();
++                                }
++                            }
++                            lh_cat[c] = expected;
++                        }
++#endif
+                         if (!SAFE_NUMERIC)
+                             lh_ptn += lh_cat[c];
+                         partial_lh_node += nstates;
