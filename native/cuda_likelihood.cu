@@ -4,12 +4,15 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <initializer_list>
 #include <memory>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -20,12 +23,13 @@ namespace {
 constexpr int block_size = 64;
 constexpr double scale_threshold = 1e-100;
 thread_local std::string last_error;
-thread_local bool last_cuda_failure = false;
+thread_local cudaError_t last_cuda_status = cudaSuccess;
 std::atomic<bool> runtime_failed{false};
+std::mutex stream_creation_mutex;
 
 void check(cudaError_t status, const char *operation) {
     if (status != cudaSuccess) {
-        last_cuda_failure = true;
+        last_cuda_status = status;
         switch (status) {
         case cudaErrorInitializationError:
         case cudaErrorInsufficientDriver:
@@ -107,6 +111,10 @@ private:
 class DeviceStream {
 public:
     DeviceStream() {
+        std::lock_guard<std::mutex> lock(stream_creation_mutex);
+        if (runtime_failed.load(std::memory_order_relaxed)) {
+            throw std::runtime_error("CUDA runtime disabled after an earlier failure");
+        }
         const auto status = cudaStreamCreateWithFlags(&value, cudaStreamNonBlocking);
         if (status != cudaSuccess && status != cudaErrorMemoryAllocation) {
             runtime_failed.store(true, std::memory_order_relaxed);
@@ -118,6 +126,57 @@ public:
     DeviceStream &operator=(const DeviceStream &) = delete;
     cudaStream_t value = nullptr;
 };
+
+}  // namespace
+
+namespace iqgpu {
+
+class SpectralRootAttempt {
+public:
+    SpectralRootAttempt(int patterns, int categories, int states, int symbols)
+        : dimensions_{patterns, categories, states, symbols} {
+        last_cuda_status = cudaSuccess;
+    }
+
+    ~SpectralRootAttempt() {
+        if (last_cuda_status == cudaErrorMemoryAllocation) {
+            auto &history = failures();
+            history.dimensions[history.next] = dimensions_;
+            history.next = (history.next + 1) % history.dimensions.size();
+        }
+    }
+
+    bool allowed() const {
+        if (runtime_failed.load(std::memory_order_relaxed)) {
+            last_error = "CUDA runtime disabled after an earlier failure";
+            return false;
+        }
+        const auto &history = failures().dimensions;
+        if (std::find(history.begin(), history.end(), dimensions_) != history.end()) {
+            last_error = "CUDA root workspace previously ran out of memory for these dimensions";
+            return false;
+        }
+        return true;
+    }
+
+private:
+    using Dimensions = std::array<int, 4>;
+    struct History {
+        std::array<Dimensions, 8> dimensions{};
+        std::size_t next = 0;
+    };
+
+    static History &failures() {
+        thread_local History history;
+        return history;
+    }
+
+    const Dimensions dimensions_;
+};
+
+}  // namespace iqgpu
+
+namespace {
 
 // Keep host buffers live until all enqueued copies finish, including on failure.
 class PendingCopies {
@@ -794,8 +853,8 @@ int iqgpu_available() {
 int iqgpu_runtime_failed() { return runtime_failed.load(std::memory_order_relaxed); }
 
 int iqgpu_take_cuda_failure() {
-    const bool failed = last_cuda_failure;
-    last_cuda_failure = false;
+    const bool failed = last_cuda_status != cudaSuccess;
+    last_cuda_status = cudaSuccess;
     return failed;
 }
 

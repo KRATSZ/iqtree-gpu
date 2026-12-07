@@ -72,12 +72,14 @@
  }  // namespace
  
  int iqgpu_theta_sites(const double *theta, const double *coefficients, const double *invariant,
-@@ -916,5 +981,57 @@
+@@ -916,5 +981,59 @@
      }
  }
  
 +int iqgpu_theta_root_categories(const double *first, const double *second, const double *coefficients,
 +    const int *states, int state_count, int patterns, int width, int categories, double *output) {
++    iqgpu::SpectralRootAttempt attempt(patterns, categories, 4, state_count);
++    if (!attempt.allowed()) return -1;
 +    try {
 +        if (!first || !coefficients || !output || patterns <= 0
 +            || (width != 1 && width != 2 && width != 4 && width != 8)

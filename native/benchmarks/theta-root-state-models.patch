@@ -86,12 +86,15 @@
          }
      }
  }
-@@ -986,18 +1010,19 @@
+@@ -986,20 +1010,21 @@
  }
  
  int iqgpu_theta_root_categories(const double *first, const double *second, const double *coefficients,
 -    const int *states, int state_count, int patterns, int width, int categories, int fuse_leaf, double *output) {
 +    const int *states, int state_count, int patterns, int width, int categories, int model_states, int fused, double *output) {
+-    iqgpu::SpectralRootAttempt attempt(patterns, categories, 4, state_count);
++    iqgpu::SpectralRootAttempt attempt(patterns, categories, model_states, state_count);
+     if (!attempt.allowed()) return -1;
      try {
          if (!first || !coefficients || !output || patterns <= 0
              || (width != 1 && width != 2 && width != 4 && width != 8)
