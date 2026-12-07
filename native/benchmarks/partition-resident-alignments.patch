@@ -58,8 +58,8 @@
  
  bool iqtreeCudaSelected() {
 @@ -456,7 +499,7 @@
-         return false;
      }
+     iqgpu_take_cuda_failure();
  
 -    thread_local Context context;
 +    Context *selected = nullptr;
@@ -85,6 +85,6 @@
 +        if (selected) {
 +            selected->handle.reset();
 +        }
-         auto &stats = statistics();
-         if (stats.fallbacks.fetch_add(1, std::memory_order_relaxed) == 0) {
-             std::fprintf(stderr, "IQTREE_CUDA_FALLBACK %s\n", error.what());
+         if (iqgpu_take_cuda_failure() || dynamic_cast<const std::bad_alloc *>(&error)
+             || dynamic_cast<const std::length_error *>(&error)) {
+             failed_workloads.record(workload);

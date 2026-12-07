@@ -128,7 +128,7 @@ def marginal_derivatives(length, rates, sqrt_freq, eigenvalues, eigenvectors):
 
 
 def main():
-    parser = argument_parser(__doc__)
+    parser = argument_parser(__doc__, library_help="Path to libiqgpu_likelihood.so")
     parser.add_argument("--derivatives", action="store_true")
     args = parse_args(parser)
     if args.backend != "cuda":

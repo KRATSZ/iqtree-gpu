@@ -37,8 +37,8 @@
 +}
 +
  int iqgpu_set_matrices(void *handle, const double *matrices) {
-     try {
-         auto &context = *static_cast<Context *>(handle);
+     if (!handle || !matrices) {
+         last_error = "Likelihood context or matrices missing";
 --- a/native/iqtree/gpu_bridge.cpp
 +++ b/native/iqtree/gpu_bridge.cpp
 @@ -32,6 +32,25 @@
@@ -64,9 +64,9 @@
 +    return stats;
 +}
 +
- struct BranchPlan {
-     struct Endpoint {
-         int buffer;
+ bool cudaRequested() {
+     static const bool requested = [] {
+         const char *value = std::getenv("IQTREE_LIKELIHOOD_BACKEND");
 @@ -130,6 +135,8 @@
      std::vector<double> lengths, frequencies, Q, rates, mixture;
      std::vector<double> weights;
@@ -163,7 +163,7 @@
          patterns = aln->getNPattern();
          tips = aln->getNSeq();
          states = pi.size();
-@@ -221,22 +272,21 @@
+@@ -221,25 +272,21 @@
          weights.resize(patterns);
          pattern_states.resize(patterns);
          std::vector<std::uint64_t> masks(std::size_t(patterns) * tips);
@@ -185,12 +185,12 @@
          }
          for (int p = 0; p < patterns; ++p) {
              const auto &pattern = aln->at(p);
+             if (pattern.size() != std::size_t(tips)) {
+                 throw std::invalid_argument("Unexpected pattern size in CUDA alignment");
+             }
              weights[p] = pattern.frequency;
              pattern_states[p] = pattern.data();
 +            if (retain_alignment) {
-+                if (pattern.size() != std::size_t(tips)) {
-+                    throw std::invalid_argument("Unexpected pattern size in CUDA alignment");
-+                }
 +                std::copy(pattern.begin(), pattern.end(), checked_states.begin() + std::size_t(p) * tips);
 +            }
              for (int tip = 0; tip < tips; ++tip) {

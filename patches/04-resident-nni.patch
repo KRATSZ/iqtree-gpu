@@ -498,7 +498,7 @@
 +    if (iqtreeCudaResidentSelected() || iqtreeCudaThetaSelected(&tree)) {
          return false;
      }
-     if (!iqtreeCudaSelected() || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
+     if (!cudaRequested() || !edge || !dad || !edge->node
 @@ -759,6 +759,14 @@
      return enabled;
  }

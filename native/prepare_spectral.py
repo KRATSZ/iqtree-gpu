@@ -6,14 +6,18 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
+
+from apply_iqtree import GPU_SOURCES, UPSTREAM_SOURCES, install
 
 
 def apply_patches(root, patch_root, names):
     for name in names:
         with (patch_root / f"{name}.patch").open("rb") as patch:
-            subprocess.run(["patch", "--batch", "--forward", "-p1", "-d", str(root)], stdin=patch, check=True)
+            result = subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-d", str(root)],
+                                    stdin=patch)
+        if result.returncode:
+            raise SystemExit(f"Cannot apply {name}.patch. The destination tree has not been updated.")
 
 
 def main():
@@ -35,16 +39,17 @@ def main():
     crossover = args.mode == "mixture-resident"
     if version not in {"3.1.4", "2.4.0"} or (version == "2.4.0" and (args.mode in {"buffer", "optimized"} or mixture)):
         parser.error("Select IQ-TREE 3.1.4 or 2.4.0. Buffer, optimized, and mixture modes require 3.1.4.")
-    if "IQTREE_CUDA_THETA" in root_cmake:
+    installed = re.search(r"^# IQTREE_SPECTRAL_MODE=(\S+)$", root_cmake, re.MULTILINE)
+    if installed and installed.group(1) == args.mode:
+        return
+    if installed or "IQTREE_CUDA_THETA" in root_cmake:
         parser.error("Select an official or standard CUDA source tree for this installation.")
 
-    gpu_sources = ("cuda_likelihood.cu", "likelihood_api.h", "iqtree/gpu_bridge.cpp", "iqtree/gpu_bridge.h")
-    upstream_sources = ["CMakeLists.txt", "tree/phylokernelnew.h"]
+    upstream_sources = [*UPSTREAM_SOURCES, "tree/phylokernelnew.h"]
     native_changes = ["theta-cuda-sites", "theta-scratch-reuse", "linked-theta-bridge"]
     resident = args.mode in {"resident", "partition-resident", "partition-lru"} or mixture
     default_spectral = args.mode in {"production", "optimized"} or resident
     if version == "3.1.4":
-        upstream_sources.append("tree/CMakeLists.txt")
         upstream_changes = ["linked-theta-integrated"]
         if args.mode in {"buffer", "root"} or default_spectral:
             upstream_changes.append("theta-buffer-score-iqtree")
@@ -84,39 +89,36 @@ def main():
     if mixture:
         upstream_changes.append("mixture-spectral-iqtree")
     if spill:
-        upstream_sources.append("tree/phylotree.cpp")
         upstream_changes.append("mixture-workspace-iqtree")
     if args.mode == "mixture-resident":
         upstream_changes.append("mixture-theta-resident-iqtree")
     if version == "3.1.4" and (args.mode == "optimized" or resident):
         upstream_changes.append("modelfinder-packet-reductions-iqtree")
     if crossover:
-        upstream_sources.extend(("tree/phylotreesse.cpp", "tree/phylosupertree.cpp", "tree/phylosupertreeplen.cpp",
+        upstream_sources.extend(("tree/phylosupertree.cpp", "tree/phylosupertreeplen.cpp",
                                  "model/partitionmodelplen.cpp"))
         upstream_changes.extend(("backend-crossover-iqtree", "partition-derivative-check-iqtree",
                                  "ordered-partition-sums-iqtree"))
         native_changes.extend(("backend-crossover-bridge", "equal-partition-spectral", "aa-invariant-spectral",
                                "ordered-dna-packet-sums-iqtree"))
 
-    subprocess.run([sys.executable, str(native / "apply_iqtree.py"), str(upstream)], check=True)
     with TemporaryDirectory(prefix="iqtree-spectral-") as directory:
         stage = Path(directory)
         (stage / "tree").mkdir()
         (stage / "native/iqtree").mkdir(parents=True)
         if crossover:
             (stage / "model").mkdir()
-        for relative in upstream_sources:
+        for relative in (*upstream_sources, "tree/phylotree.h"):
             shutil.copyfile(upstream / relative, stage / relative)
-        for relative in gpu_sources:
+        install(stage)
+        for relative in GPU_SOURCES:
             shutil.copyfile(native / relative, stage / "native" / relative)
         apply_patches(stage, native / "benchmarks", upstream_changes)
         apply_patches(stage, native / "benchmarks", native_changes)
-        for relative in upstream_sources:
-            shutil.copyfile(stage / relative, upstream / relative)
-        for relative in gpu_sources:
-            shutil.copyfile(stage / "native" / relative, upstream / "tree/gpu" / Path(relative).name)
+        bridge = stage / "tree/gpu"
+        for relative in GPU_SOURCES:
+            shutil.copyfile(stage / "native" / relative, bridge / Path(relative).name)
         if mixture:
-            bridge = upstream / "tree/gpu"
             additions = (
                 ("cuda_likelihood.cu", "mixture_constant_cache.inc"),
                 ("cuda_likelihood.cu", "mixture_likelihood.inc"),
@@ -133,7 +135,6 @@ bool iqtreeCudaMixtureSelected();
 void iqtreeCudaMixtureRecord(IqGpuMixtureStage stage, int status);
 """)
         if spill:
-            bridge = upstream / "tree/gpu"
             with (bridge / "gpu_bridge.cpp").open("a") as output:
                 output.write("\n" + (native / "iqtree/mixture_workspace.inc").read_text())
             with (bridge / "gpu_bridge.h").open("a") as output:
@@ -173,7 +174,9 @@ bool iqtreeCudaPartitionDerivativeCheckSelected();
 void iqtreeCudaRecordPartitionDerivativeCheck(double gradient, double curvature, const IqGpuResult &gpu);
 """)
             shutil.copyfile(native / "iqtree/backend_crossover.h", bridge / "backend_crossover.h")
-            shutil.copyfile(native / "iqtree/partition_sum_order.h", upstream / "utils/partition_sum_order.h")
+            (stage / "utils").mkdir()
+            shutil.copyfile(native / "iqtree/partition_sum_order.h", stage / "utils/partition_sum_order.h")
+            upstream_sources.append("utils/partition_sum_order.h")
             with (bridge / "gpu_bridge.cpp").open("a") as output:
                 output.write("\n" + (native / "iqtree/backend_crossover.inc").read_text())
                 output.write("\n" + (native / "iqtree/partition_derivative_check.inc").read_text())
@@ -189,6 +192,14 @@ bool iqgpu_matches_calibrated_device(const char *name) {
         && std::strcmp(properties.name, name) == 0;
 }
 """)
+        with (stage / "CMakeLists.txt").open("a") as output:
+            output.write(f"\n# IQTREE_SPECTRAL_MODE={args.mode}\n")
+        (upstream / "tree/gpu").mkdir(exist_ok=True)
+        for source in sorted(bridge.iterdir()):
+            shutil.copyfile(source, upstream / "tree/gpu" / source.name)
+        # Publish the marker after the other assembly outputs are in place.
+        for relative in [*upstream_sources[1:], upstream_sources[0]]:
+            shutil.copyfile(stage / relative, upstream / relative)
 
 
 if __name__ == "__main__":

@@ -6,8 +6,8 @@
  #include <limits>
 +#include <list>
  #include <memory>
+ #include <new>
  #include <stdexcept>
- #include <unordered_map>
 @@ -153,7 +154,6 @@
      std::vector<double> lengths, frequencies, Q, rates, mixture;
      std::vector<double> weights;

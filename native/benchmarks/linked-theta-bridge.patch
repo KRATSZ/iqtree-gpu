@@ -24,9 +24,9 @@
 +    if (iqtreeCudaThetaSelected()) {
 +        return false;
 +    }
-     if (!cudaRequested() || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
+     if (!cudaRequested() || !edge || !dad || !edge->node
+         || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
          return false;
-     }
 --- a/native/iqtree/gpu_bridge.h
 +++ b/native/iqtree/gpu_bridge.h
 @@ -9,3 +9,6 @@

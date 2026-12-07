@@ -185,7 +185,7 @@
      check(cudaGetLastError(), "launch resident scalar reduction");
      packet.totals.download(count, result, stream);
      check(cudaStreamSynchronize(stream), "finish resident scalar reduction");
-@@ -1810,15 +1855,96 @@
+@@ -1810,15 +1855,99 @@
  
  } // namespace
  
@@ -217,9 +217,12 @@
 +        check(cudaMemGetInfo(&free_device, &total), "query resident CUDA memory");
 +        std::size_t budget = free_device;
 +        if (const char *setting = std::getenv("IQTREE_RESIDENT_DEVICE_BUDGET_MIB")) {
++            if (*setting < '0' || *setting > '9')
++                throw std::invalid_argument("IQTREE_RESIDENT_DEVICE_BUDGET_MIB must be a positive integer");
 +            char *end;
++            errno = 0;
 +            const auto limit = std::strtoull(setting, &end, 10);
-+            if (end == setting || *end || !limit || limit > std::numeric_limits<std::size_t>::max() / mib)
++            if (errno || *end || !limit || limit > std::numeric_limits<std::size_t>::max() / mib)
 +                throw std::invalid_argument("IQTREE_RESIDENT_DEVICE_BUDGET_MIB must be a positive integer");
 +            budget = std::min(budget, std::size_t(limit) * mib);
 +        }

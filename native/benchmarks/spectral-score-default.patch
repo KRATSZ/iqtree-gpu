@@ -41,4 +41,4 @@
 +        || (tree.aln && tree.aln->num_states == 4))) {
          return false;
      }
-     if (!cudaRequested() || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
+     if (!cudaRequested() || !edge || !dad || !edge->node

@@ -2,6 +2,7 @@
 #include "../phylotree.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cmath>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -69,8 +71,9 @@ bool shouldUseCudaOffload(std::size_t patterns, std::size_t tips, int states, in
         const char *value = std::getenv("IQTREE_CUDA_MIN_PATTERNS_PER_TAXON");
         if (value) {
             char *end = nullptr;
+            errno = 0;
             const double parsed = std::strtod(value, &end);
-            if (end != value && *end == '\0' && std::isfinite(parsed) && parsed >= 0.0) {
+            if (!errno && end != value && *end == '\0' && std::isfinite(parsed) && !std::signbit(parsed)) {
                 return parsed;
             }
         }
@@ -89,6 +92,34 @@ bool shouldUseCudaOffload(std::size_t patterns, std::size_t tips, int states, in
     }
     return false;
 }
+
+struct Workload {
+    const Alignment *alignment = nullptr;
+    const Pattern *buffer = nullptr;
+    std::array<std::size_t, 4> dimensions{};
+
+    bool operator==(const Workload &other) const {
+        return alignment == other.alignment && buffer == other.buffer && dimensions == other.dimensions;
+    }
+};
+
+// Allocation and launch failures can be specific to a workload. Keep the
+// backoff local to the worker and let other workloads try their own allocations.
+struct FailedWorkloads {
+    std::array<Workload, 8> entries{};
+    std::size_t next = 0;
+
+    bool contains(const Workload &workload) const {
+        return std::find(entries.begin(), entries.end(), workload) != entries.end();
+    }
+
+    void record(const Workload &workload) {
+        entries[next] = workload;
+        next = (next + 1) % entries.size();
+    }
+};
+
+thread_local FailedWorkloads failed_workloads;
 
 struct BranchPlan {
     struct Endpoint {
@@ -290,6 +321,9 @@ struct Context {
         }
         for (int p = 0; p < patterns; ++p) {
             const auto &pattern = aln->at(p);
+            if (pattern.size() != std::size_t(tips)) {
+                throw std::invalid_argument("Unexpected pattern size in CUDA alignment");
+            }
             weights[p] = pattern.frequency;
             pattern_states[p] = pattern.data();
             for (int tip = 0; tip < tips; ++tip) {
@@ -340,12 +374,13 @@ bool iqtreeCudaSelected() {
     }
     static const bool enabled = [] {
         if (!iqgpu_available()) {
+            statistics();
             std::fprintf(stderr, "IQTREE_CUDA_FALLBACK %s\n", iqgpu_error());
             return false;
         }
         return true;
     }();
-    return enabled;
+    return enabled && !iqgpu_runtime_failed();
 }
 
 void iqtreeCudaInvalidate() {
@@ -355,7 +390,8 @@ void iqtreeCudaInvalidate() {
 }
 
 bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result) {
-    if (!cudaRequested() || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
+    if (!cudaRequested() || !edge || !dad || !edge->node
+        || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
         return false;
     }
     const auto &params = Params::getInstance();
@@ -386,6 +422,7 @@ bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, I
     if ((states != 4 && states != 20 && states != 61) || states != model->num_states
         || categories < 1 || categories > 32 || categories != rate->getNDiscreteRate()
         || aln->getNSeq() < 3 || aln->getNPattern() == 0
+        || aln->getNSeq() > (std::size_t(std::numeric_limits<int>::max()) + 2) / 2
         || aln->getNPattern() > std::size_t(std::numeric_limits<int>::max())
         || !std::isfinite(edge->length) || edge->length <= 0.0) {
         return false;
@@ -393,6 +430,12 @@ bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, I
     if (!shouldUseCudaOffload(aln->getNPattern(), aln->getNSeq(), states, categories) || !iqtreeCudaSelected()) {
         return false;
     }
+    const Workload workload{aln, aln->data(), {std::size_t(aln->getNPattern()), std::size_t(aln->getNSeq()),
+                                              std::size_t(states), std::size_t(categories)}};
+    if (failed_workloads.contains(workload)) {
+        return false;
+    }
+    iqgpu_take_cuda_failure();
 
     thread_local Context context;
     try {
@@ -422,6 +465,10 @@ bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, I
         return true;
     } catch (const std::exception &error) {
         context.handle.reset();
+        if (iqgpu_take_cuda_failure() || dynamic_cast<const std::bad_alloc *>(&error)
+            || dynamic_cast<const std::length_error *>(&error)) {
+            failed_workloads.record(workload);
+        }
         auto &stats = statistics();
         if (stats.fallbacks.fetch_add(1, std::memory_order_relaxed) == 0) {
             std::fprintf(stderr, "IQTREE_CUDA_FALLBACK %s\n", error.what());

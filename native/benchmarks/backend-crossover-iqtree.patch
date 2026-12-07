@@ -1,6 +1,6 @@
 --- a/tree/phylotree.cpp
 +++ b/tree/phylotree.cpp
-@@ -172,5 +172,8 @@
+@@ -172,6 +172,9 @@
  PhyloTree::PhyloTree(Alignment *aln) : MTree(), CheckpointFactory() {
      init();
      this->aln = aln;
@@ -9,6 +9,7 @@
 +#endif
  }
  
+ PhyloTree::PhyloTree(string& treeString, Alignment* aln, bool isRooted) : MTree() {
 @@ -394,6 +397,7 @@
  #define FAST_NAME_CHECK 1
  void PhyloTree::setAlignment(Alignment *alignment) {

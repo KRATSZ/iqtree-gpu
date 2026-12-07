@@ -19,7 +19,10 @@ struct IqGpuResult {
 
 extern "C" {
 int iqgpu_available();
+int iqgpu_runtime_failed();
+int iqgpu_take_cuda_failure();  // Read and clear the calling thread's CUDA error flag.
 // The last operation evaluates the root across its right-hand edge.
+// One caller at a time may use a context, on the CUDA device that created it.
 void *iqgpu_create(int states, int categories, int patterns, int tips, int slots, int matrices,
                    const IqGpuOperation *operations, int operation_count,
                    const std::uint64_t *tip_masks, const double *pattern_weights,

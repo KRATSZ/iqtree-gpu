@@ -4,8 +4,10 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <initializer_list>
 #include <memory>
 #include <limits>
 #include <stdexcept>
@@ -18,11 +20,40 @@ namespace {
 constexpr int block_size = 64;
 constexpr double scale_threshold = 1e-100;
 thread_local std::string last_error;
+thread_local bool last_cuda_failure = false;
+std::atomic<bool> runtime_failed{false};
 
 void check(cudaError_t status, const char *operation) {
     if (status != cudaSuccess) {
+        last_cuda_failure = true;
+        switch (status) {
+        case cudaErrorInitializationError:
+        case cudaErrorInsufficientDriver:
+        case cudaErrorNoDevice:
+        case cudaErrorNoKernelImageForDevice:
+        case cudaErrorIllegalAddress:
+        case cudaErrorLaunchFailure:
+        case cudaErrorSystemNotReady:
+        case cudaErrorSystemDriverMismatch:
+        case cudaErrorCompatNotSupportedOnDevice:
+            runtime_failed.store(true, std::memory_order_relaxed);
+            break;
+        default:
+            break;
+        }
         throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
     }
+}
+
+std::size_t checked_elements(std::initializer_list<std::size_t> dimensions) {
+    std::size_t count = 1;
+    for (const auto dimension : dimensions) {
+        if (dimension && count > std::numeric_limits<std::size_t>::max() / dimension) {
+            throw std::length_error("Likelihood dimensions exceed address space");
+        }
+        count *= dimension;
+    }
+    return count;
 }
 
 template<class T>
@@ -31,7 +62,7 @@ public:
     DeviceBuffer() = default;
     DeviceBuffer(const DeviceBuffer &) = delete;
     DeviceBuffer &operator=(const DeviceBuffer &) = delete;
-    ~DeviceBuffer() { cudaFree(data_); }
+    ~DeviceBuffer() { if (data_) cudaFree(data_); }
 
     void allocate(std::size_t count) {
         if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
@@ -41,7 +72,7 @@ public:
         if (count) {
             check(cudaMalloc(&new_data, count * sizeof(T)), "cudaMalloc");
         }
-        cudaFree(data_);
+        if (data_) cudaFree(data_);
         data_ = new_data;
         count_ = count;
     }
@@ -75,11 +106,35 @@ private:
 
 class DeviceStream {
 public:
-    DeviceStream() { check(cudaStreamCreateWithFlags(&value, cudaStreamNonBlocking), "create stream"); }
+    DeviceStream() {
+        const auto status = cudaStreamCreateWithFlags(&value, cudaStreamNonBlocking);
+        if (status != cudaSuccess && status != cudaErrorMemoryAllocation) {
+            runtime_failed.store(true, std::memory_order_relaxed);
+        }
+        check(status, "create stream");
+    }
     ~DeviceStream() { cudaStreamDestroy(value); }
     DeviceStream(const DeviceStream &) = delete;
     DeviceStream &operator=(const DeviceStream &) = delete;
     cudaStream_t value = nullptr;
+};
+
+// Keep host buffers live until all enqueued copies finish, including on failure.
+class PendingCopies {
+public:
+    explicit PendingCopies(cudaStream_t stream) : stream_(stream) {}
+    ~PendingCopies() { if (stream_) cudaStreamSynchronize(stream_); }
+    PendingCopies(const PendingCopies &) = delete;
+    PendingCopies &operator=(const PendingCopies &) = delete;
+
+    void finish(const char *operation) {
+        const auto status = cudaStreamSynchronize(stream_);
+        stream_ = nullptr;
+        check(status, operation);
+    }
+
+private:
+    cudaStream_t stream_;
 };
 
 struct Sum {
@@ -348,7 +403,7 @@ __device__ CategoryValue evaluate_category(const DeviceInput &in, int pattern, i
         double value;
         double d1 = 0.0, d2 = 0.0;
         if (derivatives && in.reuse_root_sides && root.right >= 0) {
-            const int row = (category * states + state) * states;
+            const auto row = (std::size_t(category) * states + state) * states;
             value = 0.0;
             #pragma unroll
             for (int entry = 0; entry < states; ++entry) {
@@ -360,7 +415,7 @@ __device__ CategoryValue evaluate_category(const DeviceInput &in, int pattern, i
         } else {
             value = transform<states>(in, root.right, right + state * states, pattern);
             if (derivatives) {
-                const int row = (category * states + state) * states;
+                const auto row = (std::size_t(category) * states + state) * states;
                 d1 = transform<states>(in, root.right, in.first + row, pattern);
                 d2 = transform<states>(in, root.right, in.second + row, pattern);
             }
@@ -493,12 +548,53 @@ void launch(const DeviceInput &in, int blocks, bool derivatives, cudaStream_t st
     check(cudaGetLastError(), "launch likelihood kernel");
 }
 
+bool validate_plan(int tips, int slots, int matrices, const IqGpuOperation *ops, int count) {
+    std::vector<bool> initialized(slots);
+    const int focal = ops[count - 1].right_matrix;
+    bool focal_exclusive = true;
+    const auto valid_child = [&](int child) {
+        return child < 0 ? -1 - child < tips : child < slots && initialized[child];
+    };
+    for (int i = 0; i < count; ++i) {
+        const auto &op = ops[i];
+        const bool root = i == count - 1;
+        if ((root ? op.destination != -1
+                  : op.destination < 0 || op.destination >= slots
+                    || op.destination == op.left || op.destination == op.right)
+            || !valid_child(op.left) || !valid_child(op.right)
+            || op.left_matrix < 0 || op.left_matrix >= matrices
+            || op.right_matrix < 0 || op.right_matrix >= matrices) {
+            throw std::invalid_argument("Invalid likelihood operation");
+        }
+        if (op.left_matrix == focal || (!root && op.right_matrix == focal)) {
+            focal_exclusive = false;
+        }
+        if (!root) initialized[op.destination] = true;
+    }
+    return focal_exclusive;
+}
+
+template<class Mask>
+void copy_tip_masks(const std::uint64_t *source, std::size_t count, int states, Mask *output) {
+    const auto valid = (std::uint64_t{1} << states) - 1;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto mask = source[i];
+        if (!mask || (mask & ~valid)) {
+            throw std::invalid_argument("Invalid tip state mask");
+        }
+        if (output) output[i] = static_cast<Mask>(mask);
+    }
+}
+
 struct Context {
     int states;
     int patterns;
     int block_count;
     int focal_matrix;
     int allocated_slots;
+    const int tip_count;
+    const int matrix_count;
+    bool focal_exclusive;
     DeviceStream stream;
     DeviceInput in{};
     DeviceBuffer<IqGpuOperation> operations;
@@ -518,39 +614,40 @@ struct Context {
     bool dna_tip_pairs_current = false;
 
     Context(int state_count, int categories, int patterns_, int tip_count, int slot_count,
-            int matrix_count, const IqGpuOperation *ops, int op_count, const std::uint64_t *tip_masks,
-            const double *pattern_weights, const double *pi, const double *mix)
+            int matrices_, const IqGpuOperation *ops, int op_count, const std::uint64_t *tip_masks,
+            const double *pattern_weights, const double *pi, const double *mix, bool exclusive)
         : states(state_count), patterns(patterns_), block_count((patterns - 1) / block_size + 1),
-          allocated_slots(slot_count) {
-        if ((states != 4 && states != 20 && states != 61) || categories < 1 || patterns < 1
-            || tip_count < 2 || slot_count < 0 || matrix_count < 2 || op_count < 1) {
-            throw std::invalid_argument("Invalid likelihood dimensions");
-        }
+          allocated_slots(slot_count), tip_count(tip_count), matrix_count(matrices_), focal_exclusive(exclusive) {
         focal_matrix = ops[op_count - 1].right_matrix;
         operations.allocate(op_count);
         const auto tip_size = std::size_t(tip_count) * patterns;
         weights.allocate(patterns);
         frequencies.allocate(states);
         cat_weights.allocate(categories);
-        matrices.allocate(std::size_t(matrix_count) * categories * states * states);
-        partials.allocate(std::size_t(slot_count) * states * patterns);
+        matrices.allocate(checked_elements({std::size_t(matrix_count), std::size_t(categories),
+                                            std::size_t(states), std::size_t(states)}));
+        partials.allocate(checked_elements({std::size_t(slot_count), std::size_t(states), std::size_t(patterns)}));
         blocks.allocate(block_count);
         totals.resize(block_count);
-        operations.upload(ops, stream.value);
         std::vector<std::uint8_t> compact_dna;
         std::vector<std::uint32_t> compact_protein;
+        PendingCopies copies(stream.value);
+        operations.upload(ops, stream.value);
         const void *device_tips;
         if (states == 4) {
-            compact_dna.assign(tip_masks, tip_masks + tip_size);
+            compact_dna.resize(tip_size);
+            copy_tip_masks(tip_masks, tip_size, states, compact_dna.data());
             dna_tips.allocate(tip_size);
             dna_tips.upload(compact_dna.data(), stream.value);
             device_tips = dna_tips.get();
         } else if (states == 20) {
-            compact_protein.assign(tip_masks, tip_masks + tip_size);
+            compact_protein.resize(tip_size);
+            copy_tip_masks(tip_masks, tip_size, states, compact_protein.data());
             protein_tips.allocate(tip_size);
             protein_tips.upload(compact_protein.data(), stream.value);
             device_tips = protein_tips.get();
         } else {
+            copy_tip_masks<std::uint64_t>(tip_masks, tip_size, states, nullptr);
             codon_tips.allocate(tip_size);
             codon_tips.upload(tip_masks, stream.value);
             device_tips = codon_tips.get();
@@ -558,7 +655,7 @@ struct Context {
         weights.upload(pattern_weights, stream.value);
         frequencies.upload(pi, stream.value);
         cat_weights.upload(mix, stream.value);
-        check(cudaStreamSynchronize(stream.value), "finish likelihood setup");
+        copies.finish("finish likelihood setup");
         in = {categories, patterns, op_count, operations.get(), device_tips, weights.get(),
               frequencies.get(), cat_weights.get(), matrices.get(), nullptr, nullptr,
               partials.get(), nullptr, nullptr, nullptr, false, nullptr, blocks.get(), nullptr, nullptr};
@@ -568,17 +665,20 @@ struct Context {
         if (slots < 0 || operation_count != in.operation_count || !ops) {
             throw std::invalid_argument("Incompatible replacement tree plan");
         }
+        const bool exclusive = validate_plan(tip_count, slots, matrix_count, ops, operation_count);
         has_matrices = false;
         sides_cached = false;
         dna_tip_pairs_current = false;
         if (slots > allocated_slots) {
-            partials.allocate(std::size_t(slots) * states * patterns);
+            partials.allocate(checked_elements({std::size_t(slots), std::size_t(states), std::size_t(patterns)}));
             in.partials = partials.get();
             allocated_slots = slots;
         }
+        PendingCopies copies(stream.value);
         operations.upload(ops, stream.value);
-        check(cudaStreamSynchronize(stream.value), "finish tree plan upload");
+        copies.finish("finish tree plan upload");
         focal_matrix = ops[operation_count - 1].right_matrix;
+        focal_exclusive = exclusive;
     }
 
     void score(const double *d1, const double *d2, IqGpuResult &out, double *site) {
@@ -586,15 +686,21 @@ struct Context {
             throw std::invalid_argument("Likelihood matrices or derivative pair missing");
         }
         const bool derivatives = d1 != nullptr;
+        PendingCopies copies(stream.value);
         if (states == 4 && in.operation_count > 1 && !dna_tip_pairs_current) {
-            const auto combinations = std::size_t(in.operation_count - 1) * in.categories * 16;
+            const auto combinations = checked_elements({std::size_t(in.operation_count - 1),
+                                                        std::size_t(in.categories), 16});
+            const auto pair_blocks = (combinations - 1) / 128 + 1;
+            if (pair_blocks > std::numeric_limits<int>::max()) {
+                throw std::length_error("DNA tip table exceeds CUDA grid size");
+            }
             if (!dna_tip_pairs.get()) {
                 dna_tip_pair_scales.allocate(combinations);
-                dna_tip_pairs.allocate(combinations * 4);
+                dna_tip_pairs.allocate(checked_elements({combinations, 4}));
                 in.dna_tip_pair_scales = dna_tip_pair_scales.get();
                 in.dna_tip_pairs = dna_tip_pairs.get();
             }
-            prepare_dna_tip_pairs<<<(combinations + 127) / 128, 128, 0, stream.value>>>(
+            prepare_dna_tip_pairs<<<pair_blocks, 128, 0, stream.value>>>(
                 in, dna_tip_pairs.get(), dna_tip_pair_scales.get());
             check(cudaGetLastError(), "prepare DNA tip-pair likelihoods");
             dna_tip_pairs_current = true;
@@ -603,7 +709,8 @@ struct Context {
             const auto count = std::size_t(in.categories) * states * states;
             first.allocate(count);
             second.allocate(count);
-            const auto cache_count = std::size_t(in.categories) * states * patterns;
+            const auto cache_count = checked_elements({std::size_t(in.categories), std::size_t(states),
+                                                       std::size_t(patterns)});
             cached_left.allocate(cache_count);
             cached_right.allocate(cache_count);
             cached_scale.allocate(std::size_t(in.categories) * patterns);
@@ -623,14 +730,14 @@ struct Context {
         }
         in.site_log_likelihoods = site ? site_lh.get() : nullptr;
         in.reuse_root_sides = sides_cached;
-        if (!derivatives && states != 61 && in.categories > 1 && allocated_slots > 0
+        if (!derivatives && states != 61 && in.categories > 1 && in.categories <= 65535 && allocated_slots > 0
             && std::getenv("IQGPU_PARALLEL_CATEGORIES")) {
             if (!category_scores.get()) {
                 category_scores.allocate(std::size_t(in.categories) * patterns);
             }
             const auto slice = std::size_t(allocated_slots) * states * patterns;
             if (parallel_slots < allocated_slots) {
-                category_scratch.allocate(slice * in.categories);
+                category_scratch.allocate(checked_elements({slice, std::size_t(in.categories)}));
                 parallel_slots = allocated_slots;
             }
             auto parallel_input = in;
@@ -651,17 +758,18 @@ struct Context {
         if (site) {
             site_lh.download_async(site, stream.value);
         }
-        check(cudaStreamSynchronize(stream.value), "finish likelihood kernel");
+        copies.finish("finish likelihood kernel");
         long double likelihood = 0.0L, derivative1 = 0.0L, derivative2 = 0.0L;
         for (const auto &value : totals) {
             likelihood += value.log_likelihood;
             derivative1 += value.first;
             derivative2 += value.second;
         }
-        if (!std::isfinite(likelihood) || !std::isfinite(derivative1) || !std::isfinite(derivative2)) {
+        const IqGpuResult result{double(likelihood), double(derivative1), double(derivative2)};
+        if (!std::isfinite(result.log_likelihood) || !std::isfinite(result.first) || !std::isfinite(result.second)) {
             throw std::runtime_error("The likelihood or derivative is nonfinite");
         }
-        out = {double(likelihood), double(derivative1), double(derivative2)};
+        out = result;
         if (derivatives) {
             sides_cached = true;
         }
@@ -683,13 +791,31 @@ int iqgpu_available() {
     return devices > 0;
 }
 
+int iqgpu_runtime_failed() { return runtime_failed.load(std::memory_order_relaxed); }
+
+int iqgpu_take_cuda_failure() {
+    const bool failed = last_cuda_failure;
+    last_cuda_failure = false;
+    return failed;
+}
+
 void *iqgpu_create(int states, int categories, int patterns, int tips, int slots, int matrices,
                    const IqGpuOperation *operations, int operation_count,
                    const std::uint64_t *tip_masks, const double *pattern_weights,
                    const double *frequencies, const double *category_weights) {
     try {
+        if ((states != 4 && states != 20 && states != 61) || categories < 1 || patterns < 1
+            || tips < 2 || slots < 0 || matrices < 2 || operation_count < 1
+            || !operations || !tip_masks || !pattern_weights || !frequencies || !category_weights) {
+            throw std::invalid_argument("Invalid likelihood dimensions or inputs");
+        }
+        checked_elements({std::size_t(slots), std::size_t(states), std::size_t(patterns), sizeof(double)});
+        checked_elements({std::size_t(matrices), std::size_t(categories), std::size_t(states),
+                          std::size_t(states), sizeof(double)});
+        checked_elements({std::size_t(tips), std::size_t(patterns), sizeof(std::uint64_t)});
+        const bool exclusive = validate_plan(tips, slots, matrices, operations, operation_count);
         return new Context(states, categories, patterns, tips, slots, matrices, operations,
-                           operation_count, tip_masks, pattern_weights, frequencies, category_weights);
+                           operation_count, tip_masks, pattern_weights, frequencies, category_weights, exclusive);
     } catch (const std::exception &error) {
         last_error = error.what();
         return nullptr;
@@ -697,6 +823,10 @@ void *iqgpu_create(int states, int categories, int patterns, int tips, int slots
 }
 
 int iqgpu_set_plan(void *handle, int slots, const IqGpuOperation *operations, int operation_count) {
+    if (!handle) {
+        last_error = "Likelihood context missing";
+        return -1;
+    }
     try {
         static_cast<Context *>(handle)->set_plan(slots, operations, operation_count);
         return 0;
@@ -707,13 +837,18 @@ int iqgpu_set_plan(void *handle, int slots, const IqGpuOperation *operations, in
 }
 
 int iqgpu_set_matrices(void *handle, const double *matrices) {
+    if (!handle || !matrices) {
+        last_error = "Likelihood context or matrices missing";
+        return -1;
+    }
     try {
         auto &context = *static_cast<Context *>(handle);
         context.has_matrices = false;
         context.sides_cached = false;
         context.dna_tip_pairs_current = false;
+        PendingCopies copies(context.stream.value);
         context.matrices.upload(matrices, context.stream.value);
-        check(cudaStreamSynchronize(context.stream.value), "finish matrix upload");
+        copies.finish("finish matrix upload");
         context.has_matrices = true;
         return 0;
     } catch (const std::exception &error) {
@@ -724,20 +859,29 @@ int iqgpu_set_matrices(void *handle, const double *matrices) {
 
 
 int iqgpu_set_matrix(void *handle, int index, const double *matrix) {
+    if (!handle || !matrix) {
+        last_error = "Likelihood context or matrix missing";
+        return -1;
+    }
+    auto &context = *static_cast<Context *>(handle);
+    if (!context.has_matrices || index < 0 || index >= context.matrix_count) {
+        last_error = "No matrix storage for edge update";
+        return -1;
+    }
     try {
-        auto &context = *static_cast<Context *>(handle);
-        if (!context.has_matrices || index < 0) {
-            throw std::invalid_argument("No matrix storage for edge update");
-        }
         const auto count = std::size_t(context.in.categories) * context.states * context.states;
-        if (index != context.focal_matrix) {
+        if (index != context.focal_matrix || !context.focal_exclusive) {
             context.sides_cached = false;
             context.dna_tip_pairs_current = false;
         }
+        PendingCopies copies(context.stream.value);
         context.matrices.upload_slice(index * count, count, matrix, context.stream.value);
-        check(cudaStreamSynchronize(context.stream.value), "finish focal matrix upload");
+        copies.finish("finish focal matrix upload");
         return 0;
     } catch (const std::exception &error) {
+        context.has_matrices = false;
+        context.sides_cached = false;
+        context.dna_tip_pairs_current = false;
         last_error = error.what();
         return -1;
     }
@@ -745,10 +889,17 @@ int iqgpu_set_matrix(void *handle, int index, const double *matrix) {
 
 int iqgpu_score(void *handle, const double *first, const double *second,
                 IqGpuResult *result, double *site_log_likelihoods) {
+    if (!handle || !result) {
+        last_error = "Likelihood context or score output missing";
+        return -1;
+    }
+    auto &context = *static_cast<Context *>(handle);
     try {
-        static_cast<Context *>(handle)->score(first, second, *result, site_log_likelihoods);
+        context.score(first, second, *result, site_log_likelihoods);
         return 0;
     } catch (const std::exception &error) {
+        context.sides_cached = false;
+        context.dna_tip_pairs_current = false;
         last_error = error.what();
         return -1;
     }

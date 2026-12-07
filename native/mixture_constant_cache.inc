@@ -1,5 +1,6 @@
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -51,9 +52,12 @@ std::size_t mixture_mib_limit(const char *key, std::size_t fallback) {
     const char *setting = std::getenv(key);
     if (!setting)
         return fallback * mib;
+    if (*setting < '0' || *setting > '9')
+        return 0;
     char *end = nullptr;
+    errno = 0;
     const auto limit = std::strtoull(setting, &end, 10);
-    return end != setting && !*end && limit <= std::numeric_limits<std::size_t>::max() / mib
+    return !errno && !*end && limit <= std::numeric_limits<std::size_t>::max() / mib
         ? std::size_t(limit) * mib : 0;
 }
 

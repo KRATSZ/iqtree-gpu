@@ -1,9 +1,10 @@
 --- a/native/iqtree/gpu_bridge.cpp
 +++ b/native/iqtree/gpu_bridge.cpp
-@@ -39,6 +39,10 @@
+@@ -39,6 +39,11 @@
  bool cudaRequested() {
 +    static const char *selection = std::getenv("IQTREE_LIKELIHOOD_BACKEND");
-+    if ((!selection || std::strcmp(selection, "auto") == 0) && std::getenv("IQTREE_CUDA_AUTO_PROFILE")) {
++    static const char *profile = std::getenv("IQTREE_CUDA_AUTO_PROFILE");
++    if (profile && *profile && (!selection || std::strcmp(selection, "auto") == 0)) {
 +        return iqtreeCudaAutoSelected();
 +    }
      static const bool requested = [] {

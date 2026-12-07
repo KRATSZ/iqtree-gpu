@@ -32,7 +32,7 @@
 +    if (iqtreeCudaThetaSelected(&tree)) {
          return false;
      }
-     if (!cudaRequested() || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
+     if (!cudaRequested() || !edge || !dad || !edge->node
 --- a/native/iqtree/gpu_bridge.h
 +++ b/native/iqtree/gpu_bridge.h
 @@ -10,7 +10,7 @@

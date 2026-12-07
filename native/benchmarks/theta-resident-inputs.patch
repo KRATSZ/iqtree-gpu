@@ -1,18 +1,14 @@
 --- a/native/cuda_likelihood.cu
 +++ b/native/cuda_likelihood.cu
-@@ -4,7 +4,10 @@
- #include <cuda_runtime.h>
- #include <math_constants.h>
- 
-+#include <atomic>
+@@ -7,4 +7,6 @@
+ #include <atomic>
  #include <cmath>
 +#include <cstdio>
 +#include <cstring>
  #include <cstdlib>
- #include <memory>
- #include <limits>
+ #include <initializer_list>
 @@ -789,25 +792,84 @@
-     curvature[pattern] = theta_multiply_add(-gradient, gradient, __dmul_rn(ddf, inverse), fused);
+     output[pattern] = __dadd_rn(__dadd_rn(sum[0], sum[1]), __dadd_rn(sum[2], sum[3]));
  }
  
 +struct SpectralTransferCounters {

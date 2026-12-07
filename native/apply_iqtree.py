@@ -4,6 +4,11 @@
 import argparse
 from pathlib import Path
 import shutil
+from tempfile import TemporaryDirectory
+
+
+UPSTREAM_SOURCES = ("CMakeLists.txt", "tree/CMakeLists.txt", "tree/phylotree.cpp", "tree/phylotreesse.cpp")
+GPU_SOURCES = ("cuda_likelihood.cu", "likelihood_api.h", "iqtree/gpu_bridge.cpp", "iqtree/gpu_bridge.h")
 
 
 def insert(path, replacements, marker):
@@ -19,15 +24,12 @@ def insert(path, replacements, marker):
     path.write_bytes(source.replace("\n", newline).encode())
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path)
-    root = parser.parse_args().source
+def install(root):
     here = Path(__file__).resolve().parent
     bridge = root / "tree/gpu"
     bridge.mkdir(exist_ok=True)
-    for source in (here / "likelihood_api.h", here / "cuda_likelihood.cu",
-                   here / "iqtree/gpu_bridge.h", here / "iqtree/gpu_bridge.cpp"):
+    for relative in GPU_SOURCES:
+        source = here / relative
         shutil.copyfile(source, bridge / source.name)
 
     insert(root / "CMakeLists.txt", [
@@ -114,6 +116,26 @@ endif()"""),
     }
 #endif"""),
     ], "tryIqtreeCudaBranch")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    root = parser.parse_args().source
+    if "IQTREE_CUDA_THETA" in (root / "CMakeLists.txt").read_text():
+        parser.error("Select an official or standard CUDA source tree for this installation.")
+    with TemporaryDirectory(prefix="iqtree-offload-") as directory:
+        stage = Path(directory)
+        (stage / "tree").mkdir()
+        for relative in (*UPSTREAM_SOURCES, "tree/phylotree.h"):
+            shutil.copyfile(root / relative, stage / relative)
+        install(stage)
+        (root / "tree/gpu").mkdir(exist_ok=True)
+        for relative in (*UPSTREAM_SOURCES, *(f"tree/gpu/{Path(name).name}" for name in GPU_SOURCES)):
+            source = stage / relative
+            target = root / relative
+            if not target.is_file() or target.read_bytes() != source.read_bytes():
+                shutil.copyfile(source, target)
 
 
 if __name__ == "__main__":
