@@ -41,4 +41,4 @@
 +        || (tree.aln && tree.aln->num_states == 4))) {
          return false;
      }
-     if (!iqtreeCudaSelected() || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
+     if (!cudaRequested() || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {

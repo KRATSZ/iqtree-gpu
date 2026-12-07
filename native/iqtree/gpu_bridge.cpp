@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +34,60 @@ struct Statistics {
 Statistics &statistics() {
     static Statistics stats;
     return stats;
+}
+
+bool cudaRequested() {
+    static const bool requested = [] {
+        const char *value = std::getenv("IQTREE_LIKELIHOOD_BACKEND");
+        return value && (std::strcmp(value, "cuda") == 0 || std::strcmp(value, "auto") == 0);
+    }();
+    return requested;
+}
+
+bool shouldUseCudaOffload(std::size_t patterns, std::size_t tips, int states, int categories) {
+    static const bool force = [] {
+        const char *value = std::getenv("IQTREE_CUDA_FORCE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (force) {
+        return true;
+    }
+
+    static const std::size_t min_patterns = []() -> std::size_t {
+        const char *value = std::getenv("IQTREE_CUDA_MIN_PATTERNS");
+        if (value && *value >= '0' && *value <= '9') {
+            char *end = nullptr;
+            errno = 0;
+            const auto parsed = std::strtoull(value, &end, 10);
+            if (!errno && *end == '\0' && parsed <= std::numeric_limits<std::size_t>::max()) {
+                return parsed;
+            }
+        }
+        return 1024;
+    }();
+    static const double min_patterns_per_taxon = [] {
+        const char *value = std::getenv("IQTREE_CUDA_MIN_PATTERNS_PER_TAXON");
+        if (value) {
+            char *end = nullptr;
+            const double parsed = std::strtod(value, &end);
+            if (end != value && *end == '\0' && std::isfinite(parsed) && parsed >= 0.0) {
+                return parsed;
+            }
+        }
+        return 4.0;
+    }();
+    if (patterns >= min_patterns && patterns >= min_patterns_per_taxon * tips) {
+        return true;
+    }
+
+    static std::atomic<bool> reported{false};
+    if (!reported.exchange(true, std::memory_order_relaxed)) {
+        statistics();
+        std::fprintf(stderr, "IQTREE_CUDA_SKIP_SMALL_WORKLOAD patterns=%zu taxa=%zu states=%d categories=%d "
+                     "min_patterns=%zu min_patterns_per_taxon=%.2f (routing to CPU; set IQTREE_CUDA_FORCE=1 to override)\n",
+                     patterns, tips, states, categories, min_patterns, min_patterns_per_taxon);
+    }
+    return false;
 }
 
 struct BranchPlan {
@@ -280,11 +335,10 @@ struct Context {
 }  // namespace
 
 bool iqtreeCudaSelected() {
+    if (!cudaRequested()) {
+        return false;
+    }
     static const bool enabled = [] {
-        const char *value = std::getenv("IQTREE_LIKELIHOOD_BACKEND");
-        if (!value || std::strcmp(value, "cuda") != 0) {
-            return false;
-        }
         if (!iqgpu_available()) {
             std::fprintf(stderr, "IQTREE_CUDA_FALLBACK %s\n", iqgpu_error());
             return false;
@@ -295,13 +349,13 @@ bool iqtreeCudaSelected() {
 }
 
 void iqtreeCudaInvalidate() {
-    if (iqtreeCudaSelected()) {
+    if (cudaRequested()) {
         alignment_epoch.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
 bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result) {
-    if (!iqtreeCudaSelected() || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
+    if (!cudaRequested() || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
         return false;
     }
     const auto &params = Params::getInstance();
@@ -334,6 +388,9 @@ bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, I
         || aln->getNSeq() < 3 || aln->getNPattern() == 0
         || aln->getNPattern() > std::size_t(std::numeric_limits<int>::max())
         || !std::isfinite(edge->length) || edge->length <= 0.0) {
+        return false;
+    }
+    if (!shouldUseCudaOffload(aln->getNPattern(), aln->getNSeq(), states, categories) || !iqtreeCudaSelected()) {
         return false;
     }
 

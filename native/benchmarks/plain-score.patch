@@ -63,7 +63,7 @@
 -bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result) {
 +bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad,
 +                       IqGpuResult &result, double *site_log_likelihoods) {
-     if (!iqtreeCudaSelected() || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
+     if (!cudaRequested() || tree.rooted || tree.isSuperTree() || tree.isMixlen()) {
          return false;
      }
 @@ -355,6 +368,11 @@

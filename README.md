@@ -52,7 +52,7 @@ For the 2.4.0 offload build, use a fresh tree from the [IQ-TREE 2.4.0 release](h
 
 ## Select the backend
 
-- Set `IQTREE_LIKELIHOOD_BACKEND=cuda` before invoking the offload build. `IQTREE_CUDA_TRACE=1` reports CUDA activity and fallbacks.
+- Set `IQTREE_LIKELIHOOD_BACKEND=auto` or `IQTREE_LIKELIHOOD_BACKEND=cuda` to enable guarded CUDA offload. By default, the branch offload requires at least 1,024 distinct site patterns and at least 4.0 patterns per taxon. Short markers with many taxa, such as TIGR00037 (1,355 taxa × 109 sites), automatically use the CPU to avoid a slowdown. Tune the thresholds with `IQTREE_CUDA_MIN_PATTERNS` and `IQTREE_CUDA_MIN_PATTERNS_PER_TAXON`, or set `IQTREE_CUDA_FORCE=1` to bypass them. `IQTREE_CUDA_TRACE=1` reports CUDA activity and fallbacks.
 - On the resident build, set `IQTREE_LIKELIHOOD_BACKEND=cuda` and `IQTREE_RESIDENT_FIXED_FIT=1` for first fitting. `IQTREE_RESIDENT_SHARDS` selects the number of logical shards, which can share one device.
 - On the resident build, `IQTREE_NNI_ROUND=gpu-local` selects the fixed-model local NNI harness. It uses the resident fitter and a supplied starting tree. `IQTREE_NNI_ROUND_STEPS=1` limits the harness to one round.
 
