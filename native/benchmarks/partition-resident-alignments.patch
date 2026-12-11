@@ -1,14 +1,14 @@
 --- a/native/iqtree/gpu_bridge.cpp
 +++ b/native/iqtree/gpu_bridge.cpp
-@@ -153,6 +153,7 @@
-     std::vector<double> lengths, frequencies, Q, rates, mixture;
+@@ -266,6 +266,7 @@
      std::vector<double> weights;
-     std::vector<const void *> pattern_states;
-+    bool cacheable_partition = false;
-     std::vector<PML::StateType> checked_states;
+     std::vector<PML::StateType> pattern_contents;
      std::vector<std::uint64_t> checked_symbols;
++    bool cacheable_partition = false;
      std::unordered_map<double, std::vector<double>> transitions;
-@@ -350,6 +351,48 @@
+     std::vector<double> root_matrix, first, second;
+ 
+@@ -457,6 +458,48 @@
      }
  };
  
@@ -56,8 +56,8 @@
 +
  }  // namespace
  
- bool iqtreeCudaSelected() {
-@@ -456,7 +499,7 @@
+ bool iqtreeCudaWorkloadAllowed(PhyloTree *tree, bool streamed) {
+@@ -602,7 +645,7 @@
      }
      iqgpu_take_cuda_failure();
  
@@ -66,7 +66,7 @@
      try {
          BranchPlan plan(aln->getNSeq());
          plan.set_root(edge, dad);
-@@ -471,6 +514,10 @@
+@@ -619,6 +662,10 @@
              const char *value = std::getenv("IQTREE_CUDA_MODEL_RESIDENCY");
              return !value || std::strcmp(value, "0") != 0;
          }();
@@ -77,7 +77,7 @@
          const auto current_epoch = alignment_epoch.load(std::memory_order_relaxed);
          bool reusable = context.matches_alignment(aln, states, categories, current_epoch, retain_alignment)
              && context.operations.size() == plan.operations.size() && context.lengths.size() == plan.lengths.size();
-@@ -491,7 +538,9 @@
+@@ -641,7 +688,9 @@
          }
          return true;
      } catch (const std::exception &error) {

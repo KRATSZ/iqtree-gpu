@@ -29,7 +29,7 @@
 +        && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
 +        && num_threads == 1 && num_packets == 1 && theta_all && G_matrix
 +        && gradient_vector && hessian_diagonal && branch_id >= 0 && branch_id < branchNum
-+        && iqtreeCudaThetaSelected()) {
++        && iqtreeCudaWorkloadAllowed(this, true) && iqtreeCudaThetaSelected()) {
 +        if (!theta_computed) {
 +#ifdef KERNEL_FIX_STATES
 +            computeLikelihoodBufferSIMD<VectorClass, SAFE_NUMERIC, nstates, FMA, SITE_MODEL>(
@@ -42,29 +42,29 @@
 +        }
 +        static thread_local std::vector<double> coefficients;
 +        static thread_local std::vector<double> curvatures;
-+        coefficients.resize(3 * block);
-+        curvatures.resize(nptn);
-+        std::copy(val0, val0 + block, coefficients.begin());
-+        std::copy(val1, val1 + block, coefficients.begin() + block);
-+        std::copy(val2, val2 + block, coefficients.begin() + 2 * block);
-+        double *site_gradient = G_matrix + g_index;
-+        const int status = iqgpu_theta_sites(theta_all, coefficients.data(), ptn_invar,
-+            int(nptn), int(VectorClass::size()), int(block), sse >= LK_AVX_FMA,
-+            site_gradient, curvatures.data());
-+        if (status == 0) {
-+            VectorClass first(0.0), second(0.0);
-+            for (size_t ptn = 0; ptn < nptn; ptn += VectorClass::size()) {
-+                const VectorClass weights = VectorClass().load_a(ptn_freq + ptn);
-+                first = mul_add(VectorClass().load_a(site_gradient + ptn), weights, first);
-+                second += VectorClass().load(curvatures.data() + ptn) * weights;
-+            }
-+            const double gradient = horizontal_add(first);
-+            const double curvature = horizontal_add(second);
-+            if (std::isfinite(gradient) && std::isfinite(curvature)) {
-+                *df = gradient_vector[branch_id] = gradient;
-+                *ddf = hessian_diagonal[branch_id] = curvature;
-+                iqtreeCudaRecordTheta();
-+                return;
++        if (iqtreeCudaResize(coefficients, 3 * block) && iqtreeCudaResize(curvatures, nptn)) {
++            std::copy(val0, val0 + block, coefficients.begin());
++            std::copy(val1, val1 + block, coefficients.begin() + block);
++            std::copy(val2, val2 + block, coefficients.begin() + 2 * block);
++            double *site_gradient = G_matrix + g_index;
++            const int status = iqgpu_theta_sites(theta_all, coefficients.data(), ptn_invar,
++                int(nptn), int(VectorClass::size()), int(block), sse >= LK_AVX_FMA,
++                site_gradient, curvatures.data());
++            if (status == 0) {
++                VectorClass first(0.0), second(0.0);
++                for (size_t ptn = 0; ptn < orig_nptn; ptn += VectorClass::size()) {
++                    const VectorClass weights = VectorClass().load_a(ptn_freq + ptn);
++                    first = mul_add(VectorClass().load_a(site_gradient + ptn), weights, first);
++                    second += VectorClass().load(curvatures.data() + ptn) * weights;
++                }
++                const double gradient = horizontal_add(first);
++                const double curvature = horizontal_add(second);
++                if (std::isfinite(gradient) && std::isfinite(curvature)) {
++                    *df = gradient_vector[branch_id] = gradient;
++                    *ddf = hessian_diagonal[branch_id] = curvature;
++                    iqtreeCudaRecordTheta();
++                    return;
++                }
 +            }
 +        }
 +    }

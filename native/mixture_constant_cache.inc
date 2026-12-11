@@ -1,6 +1,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -9,6 +10,8 @@
 namespace {
 
 enum class MixtureInputKind { tips, inverse, invariant };
+
+bool evict_idle_mixture_theta(int device);
 
 struct MixtureInputTally {
     std::atomic<std::size_t> uploads{0}, bytes{0}, hits{0}, reused{0};
@@ -19,7 +22,7 @@ struct MixtureInputTransfers {
     std::atomic<std::size_t> denied{0}, peak{0};
 
     ~MixtureInputTransfers() {
-        if (std::getenv("IQTREE_CUDA_TRACE")) {
+        if (env_enabled("IQTREE_CUDA_TRACE")) {
             const auto &tips = kinds[0];
             const auto &inverse = kinds[1];
             const auto &invariant = kinds[2];
@@ -69,7 +72,8 @@ std::uint64_t mixture_input_signature(const unsigned char *source, std::size_t b
         hash = (hash ^ word) * 1099511628211ULL;
     }
     std::uint64_t remainder = 0;
-    std::memcpy(&remainder, source, bytes);
+    if (bytes)
+        std::memcpy(&remainder, source, bytes);
     return (hash ^ remainder) * 1099511628211ULL;
 }
 
@@ -102,21 +106,29 @@ const T *resident_mixture_input(MixtureInputKind kind, const T *source, std::siz
         const char *setting = std::getenv("IQTREE_CUDA_MIXTURE_INPUTS");
         return setting && std::strcmp(setting, "1") == 0;
     }();
-    if (!enabled)
+    if (!enabled || !cuda_runtime_ready() || !source || !count)
         return nullptr;
     static const auto limit = mixture_mib_limit("IQTREE_CUDA_MIXTURE_INPUTS_LIMIT_MIB", 512);
     auto &transfers = mixture_input_transfers();
-    const auto bytes = count * sizeof(T);
-    if (bytes > limit) {
+    if (count > limit / sizeof(T)) {
         ++transfers.denied;
         return nullptr;
     }
+    const auto bytes = count * sizeof(T);
     const auto *host = reinterpret_cast<const unsigned char *>(source);
     const auto signature = mixture_input_signature(host, bytes);
     auto &cache = mixture_input_cache();
     std::lock_guard<std::mutex> lock(cache.mutex);
-    try {
+    using Clock = std::chrono::steady_clock;
+    struct AllocationFailure {
         int device = -1;
+        std::size_t bytes = 0;
+        Clock::time_point until{};
+    };
+    static thread_local std::array<AllocationFailure, 3> failures{};
+    auto &failure = failures[std::size_t(kind)];
+    int device = -1;
+    try {
         check(cudaGetDevice(&device), "get mixture input device");
         const auto range = cache.entries.equal_range(signature);
         for (auto entry = range.first; entry != range.second; ++entry) {
@@ -129,10 +141,14 @@ const T *resident_mixture_input(MixtureInputKind kind, const T *source, std::siz
                 return reinterpret_cast<const T *>(value.buffer.get());
             }
         }
+        if (failure.device == device && failure.bytes == bytes && Clock::now() < failure.until) {
+            ++transfers.denied;
+            return nullptr;
+        }
         std::size_t free_bytes = 0, total_bytes = 0;
         check(cudaMemGetInfo(&free_bytes, &total_bytes), "get mixture input capacity");
         constexpr auto workspace_reserve = std::size_t(2) << 30;
-        if (bytes > limit - cache.allocated || free_bytes < bytes + workspace_reserve) {
+        if (bytes > limit - cache.allocated || free_bytes < workspace_reserve || bytes > free_bytes - workspace_reserve) {
             ++transfers.denied;
             return nullptr;
         }
@@ -146,7 +162,15 @@ const T *resident_mixture_input(MixtureInputKind kind, const T *source, std::siz
         transfers.peak = cache.allocated;
         record_mixture_input_upload(kind, bytes);
         return device_input;
-    } catch (const std::exception &) {
+    } catch (const std::exception &error) {
+        const bool oom = last_cuda_status == cudaErrorMemoryAllocation;
+        recover_cuda_error(error);
+        if (iqgpu_runtime_failed())
+            throw;
+        if (oom) {
+            evict_idle_mixture_theta(device);
+            failure = {device, bytes, Clock::now() + std::chrono::seconds(30)};
+        }
         ++transfers.denied;
         return nullptr;
     }

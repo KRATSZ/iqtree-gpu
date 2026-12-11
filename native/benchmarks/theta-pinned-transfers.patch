@@ -1,6 +1,6 @@
 --- a/native/cuda_likelihood.cu
 +++ b/native/cuda_likelihood.cu
-@@ -840,9 +840,41 @@
+@@ -1106,9 +1106,43 @@
      ResidentSpectralArray theta, invariant;
  };
  
@@ -11,7 +11,8 @@
 +    PinnedSpectralArray &operator=(const PinnedSpectralArray &) = delete;
 +    ~PinnedSpectralArray() {
 +        if (data_) {
-+            cudaFreeHost(data_);
++            if (!runtime_unloading.load(std::memory_order_relaxed))
++                cleanup_cuda_error(cudaFreeHost(data_));
 +        }
 +    }
 +
@@ -20,9 +21,10 @@
 +            return;
 +        }
 +        double *replacement = nullptr;
-+        check(cudaMallocHost(&replacement, count * sizeof(double)), "allocate pinned spectral workspace");
++        check(cudaMallocHost(&replacement, checked_elements({count, sizeof(double)})), "allocate pinned spectral workspace");
 +        if (data_) {
-+            cudaFreeHost(data_);
++            if (!runtime_unloading.load(std::memory_order_relaxed))
++                cleanup_cuda_error(cudaFreeHost(data_));
 +        }
 +        data_ = replacement;
 +        capacity_ = count;
@@ -43,7 +45,7 @@
      ResidentSpectralOperands operands[2];
      int last_slot = 1;
  
-@@ -870,8 +902,7 @@
+@@ -1136,8 +1170,7 @@
              coefficient_capacity = 3 * terms;
          }
          if (patterns > pattern_capacity) {
@@ -53,20 +55,30 @@
              pattern_capacity = patterns;
          }
      }
-@@ -903,18 +934,39 @@
+@@ -1268,18 +1301,49 @@
          const auto theta_size = std::size_t(patterns) * terms;
          const bool uploaded_theta = operands.theta.upload(theta, theta_size, stream, keep_operands);
          const bool uploaded_invariant = operands.invariant.upload(invariant, patterns, stream, keep_operands);
 -        work.coefficients.upload_slice(0, 3 * terms, coefficients, stream);
-+        static const bool use_pinned = [] {
++        static const bool request_pinned = [] {
 +            const char *value = std::getenv("IQTREE_CUDA_THETA_PINNED");
 +            return value && std::strcmp(value, "1") == 0;
 +        }();
 +        const auto coefficient_count = std::size_t(3) * terms;
 +        const auto bytes = std::size_t(patterns) * sizeof(double);
++        bool use_pinned = request_pinned;
 +        if (use_pinned) {
-+            work.host_coefficients.reserve(coefficient_count);
-+            work.host_results.reserve(std::size_t(2) * patterns);
++            try {
++                work.host_coefficients.reserve(coefficient_count);
++                work.host_results.reserve(checked_elements({2, std::size_t(patterns)}));
++            } catch (const std::exception &error) {
++                recover_cuda_error(error);
++                if (iqgpu_runtime_failed())
++                    throw;
++                use_pinned = false;
++            }
++        }
++        if (use_pinned) {
 +            std::memcpy(work.host_coefficients.get(), coefficients, coefficient_count * sizeof(double));
 +            coefficients = work.host_coefficients.get();
 +        }
@@ -97,6 +109,6 @@
 +            std::memcpy(first, work.host_results.get(), bytes);
 +            std::memcpy(curvature, work.host_results.get() + patterns, bytes);
 +        }
-         static const bool trace = std::getenv("IQTREE_CUDA_TRACE") != nullptr;
+         static const bool trace = env_enabled("IQTREE_CUDA_TRACE");
          if (trace) {
              auto &counters = spectral_transfer_counters();

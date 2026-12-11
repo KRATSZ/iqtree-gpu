@@ -1,13 +1,14 @@
 --- a/native/cuda_likelihood.cu
 +++ b/native/cuda_likelihood.cu
-@@ -7,4 +7,6 @@
+@@ -9,6 +9,7 @@
+ #include <array>
  #include <atomic>
  #include <cmath>
 +#include <cstdio>
-+#include <cstring>
  #include <cstdlib>
+ #include <cstring>
  #include <initializer_list>
-@@ -789,25 +792,84 @@
+@@ -1057,25 +1058,84 @@
      output[pattern] = __dadd_rn(__dadd_rn(sum[0], sum[1]), __dadd_rn(sum[2], sum[3]));
  }
  
@@ -18,7 +19,7 @@
 +    std::atomic<unsigned long long> invariant_reused{0};
 +
 +    ~SpectralTransferCounters() {
-+        if (std::getenv("IQTREE_CUDA_TRACE")) {
++        if (env_enabled("IQTREE_CUDA_TRACE")) {
 +            std::fprintf(stderr, "IQTREE_THETA_RESIDENCY theta_uploaded=%llu theta_reused=%llu "
 +                         "invariant_uploaded=%llu invariant_reused=%llu\n", theta_uploaded.load(),
 +                         theta_reused.load(), invariant_uploaded.load(), invariant_reused.load());
@@ -100,7 +101,7 @@
              first.allocate(patterns);
              curvature.allocate(patterns);
              pattern_capacity = patterns;
-@@ -833,13 +895,19 @@
+@@ -1200,13 +1260,19 @@
          auto &work = *spectral_workspace;
          work.reserve(patterns, terms);
          const auto stream = work.stream.value;
@@ -124,11 +125,11 @@
          check(cudaGetLastError(), "launch spectral derivative kernel");
          const std::size_t bytes = std::size_t(patterns) * sizeof(double);
          check(cudaMemcpyAsync(first, work.first.get(), bytes, cudaMemcpyDeviceToHost, stream),
-@@ -847,6 +915,14 @@
+@@ -1214,6 +1280,14 @@
          check(cudaMemcpyAsync(curvature, work.curvature.get(), bytes, cudaMemcpyDeviceToHost, stream),
                "download spectral curvature");
          check(cudaStreamSynchronize(stream), "compute spectral derivatives");
-+        static const bool trace = std::getenv("IQTREE_CUDA_TRACE") != nullptr;
++        static const bool trace = env_enabled("IQTREE_CUDA_TRACE");
 +        if (trace) {
 +            auto &counters = spectral_transfer_counters();
 +            auto &theta_bytes = uploaded_theta ? counters.theta_uploaded : counters.theta_reused;

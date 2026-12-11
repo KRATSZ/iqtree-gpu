@@ -7,7 +7,7 @@
  #endif
  
  /*
-@@ -2804,6 +2805,14 @@
+@@ -2803,6 +2804,14 @@
      vector<size_t> limits;
      computeBounds<VectorClass>(num_threads, num_packets, nptn, limits);
  
@@ -15,22 +15,21 @@
 +    const bool gpu_root = !SITE_MODEL && (nstates == 4 || nstates == 20 || nstates == 61)
 +        && ncat_mix == ncat && ncat <= 32
 +        && model->getNMixtures() == 1 && !model->isSiteSpecificModel() && ASC_type == ASC_NONE
-+        && nptn <= std::size_t(std::numeric_limits<int>::max()) && iqtreeCudaThetaRootSelected();
++        && nptn <= std::size_t(std::numeric_limits<int>::max()) && iqtreeCudaWorkloadAllowed(this, true) && iqtreeCudaThetaRootSelected();
 +    const bool verify_root = gpu_root && iqtreeCudaVerifyThetaScore();
 +#endif
 +
      if (dad->isLeaf()) {
          // cout << "PhyloTree::computeLikelihoodBrachGenericSIMD dad->isLeaf()" << endl << flush;
      	// special treatment for TIP-INTERNAL NODE case
-@@ -2876,6 +2885,24 @@
+@@ -2875,6 +2884,23 @@
              for (vector<TraversalInfo>::iterator it = traversal_info.begin(); it != traversal_info.end(); it++) {
                  computePartialLikelihood(*it, ptn_lower, ptn_upper, packet_id);
              }
 +#ifdef IQTREE_CUDA_THETA
 +            bool gpu_root_ready = false;
-+            if (gpu_root && ptn_upper > ptn_lower) {
-+                static thread_local std::vector<int> states;
-+                states.resize(ptn_upper - ptn_lower);
++            static thread_local std::vector<int> states;
++            if (gpu_root && ptn_upper > ptn_lower && iqtreeCudaResize(states, ptn_upper - ptn_lower)) {
 +                for (size_t ptn = ptn_lower; ptn < ptn_upper; ++ptn) {
 +                    states[ptn - ptn_lower] = ptn < orig_nptn
 +                        ? (stateRow ? stateRow[ptn] : (aln->at(ptn))[dad->id]) : unknown;
@@ -47,7 +46,7 @@
              double *vec_tip = buffer_partial_lh_ptr + block*VectorClass::size() * packet_id;
  
              for (size_t ptn = ptn_lower; ptn < ptn_upper; ptn+=VectorClass::size()) {
-@@ -2902,36 +2929,58 @@
+@@ -2901,36 +2927,58 @@
                          partial_lh_dad += nstates;
                      }
                  } else { // normal model
@@ -127,7 +126,7 @@
                          if (!SAFE_NUMERIC)
                              lh_ptn += lh_cat[c];
                          lh_node += nstates;
-@@ -3034,6 +3083,19 @@
+@@ -3033,6 +3081,19 @@
              for (auto it = traversal_info.begin(); it != traversal_info.end(); it++) {
                  computePartialLikelihood(*it, ptn_lower, ptn_upper, packet_id);
              }
@@ -147,7 +146,7 @@
  
              VectorClass vc_tree_lh(0.0);
              VectorClass vc_prob_const(0.0);
-@@ -3063,11 +3125,28 @@
+@@ -3062,11 +3123,28 @@
                  } else {
                      double *val_tmp = val;
                      for (size_t c = 0; c < ncat_mix; c++) {

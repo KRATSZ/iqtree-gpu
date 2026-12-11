@@ -1,17 +1,16 @@
 --- a/native/cuda_likelihood.cu
 +++ b/native/cuda_likelihood.cu
-@@ -788,7 +788,35 @@
-     first[pattern] = gradient;
-     curvature[pattern] = theta_multiply_add(-gradient, gradient, __dmul_rn(ddf, inverse), fused);
+@@ -1034,6 +1034,34 @@
+     curvature[pattern] = valid ? second : CUDART_NAN;
  }
-+
+ 
 +struct ThetaWorkspace {
 +    DeviceStream stream;
 +    DeviceBuffer<double> theta, coefficients, invariant, first, curvature;
 +    std::size_t theta_capacity = 0;
 +    std::size_t coefficient_capacity = 0;
 +    std::size_t pattern_capacity = 0;
- 
++
 +    void reserve(std::size_t patterns, std::size_t terms) {
 +        const auto theta_size = patterns * terms;
 +        if (theta_size > theta_capacity) {
@@ -36,7 +35,7 @@
  }  // namespace
  
  int iqgpu_theta_sites(const double *theta, const double *coefficients, const double *invariant,
-@@ -799,26 +827,32 @@
+@@ -1047,26 +1075,33 @@
              || patterns % width != 0 || terms < 4 || terms > 128 || terms % 4 != 0) {
              throw std::invalid_argument("Invalid DNA spectral derivative dimensions");
          }
@@ -78,7 +77,8 @@
          return 0;
      } catch (const std::exception &error) {
 +        if (spectral_workspace) {
-+            cudaStreamSynchronize(spectral_workspace->stream.value);
++            if (!runtime_unloading.load(std::memory_order_relaxed))
++                cleanup_cuda_error(cudaStreamSynchronize(spectral_workspace->stream.value));
 +            spectral_workspace.reset();
 +        }
          last_error = error.what();

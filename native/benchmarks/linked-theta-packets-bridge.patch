@@ -1,6 +1,6 @@
 --- a/native/iqtree/gpu_bridge.cpp
 +++ b/native/iqtree/gpu_bridge.cpp
-@@ -19,6 +19,7 @@
+@@ -22,6 +22,7 @@
  
  struct Statistics {
      std::atomic<unsigned long> calls{0};
@@ -8,7 +8,7 @@
      std::atomic<unsigned long> fallbacks{0};
      std::atomic<unsigned long> theta_scores{0};
      std::atomic<unsigned long> theta_mismatched_vectors{0};
-@@ -30,6 +31,7 @@
+@@ -33,6 +34,7 @@
          if (trace) {
              std::fprintf(stderr, "IQTREE_CUDA_STATS derivative_calls=%lu fallback_errors=%lu\n",
                           calls.load(), fallbacks.load());
@@ -16,7 +16,7 @@
              std::fprintf(stderr, "IQTREE_CUDA_THETA_SCORES calls=%lu mismatched_vectors=%lu\n",
                           theta_scores.load(), theta_mismatched_vectors.load());
              std::fprintf(stderr, "IQTREE_CUDA_THETA_ROOTS leaf=%lu internal=%lu mismatched_vectors=%lu\n",
-@@ -368,6 +370,11 @@
+@@ -540,6 +542,11 @@
      }
  }
  
@@ -26,12 +26,15 @@
 +}
 +
  bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result) {
-     if (iqtreeCudaThetaSelected(&tree)) {
+     if (!iqtreeCudaWorkloadAllowed(&tree))
          return false;
 --- a/native/iqtree/gpu_bridge.h
 +++ b/native/iqtree/gpu_bridge.h
-@@ -19,3 +19,4 @@
+@@ -25,6 +25,7 @@
  bool iqtreeCudaThetaRootSelected();
  void iqtreeCudaRecordThetaRoot(bool leaf);
  void iqtreeCudaThetaRootMismatch();
 +void iqtreeCudaRecordThetaPacket();
+ 
+ inline bool cuda_option_enabled(const char *name) {
+     const char *value = std::getenv(name);

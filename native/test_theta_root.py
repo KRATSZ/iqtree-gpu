@@ -6,6 +6,9 @@ from ctypes import CDLL, POINTER, c_double, c_int
 from ctypes.util import find_library
 import random
 import struct
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 
 def expected_category(values, left, right, fused, fma):
@@ -29,8 +32,21 @@ def expected_category(values, left, right, fused, fma):
     return result
 
 
+def root_symbol(library, supports_fma, model_states=None):
+    expected = 3 if model_states is not None else 2 if supports_fma else 1
+    abi = getattr(library, "iqgpu_theta_root_abi_version", None)
+    if abi is None:
+        raise RuntimeError("Theta root ABI query is missing. Build a spectral root library with ABI metadata.")
+    abi.argtypes = []
+    abi.restype = c_int
+    observed = abi()
+    if observed != expected:
+        raise RuntimeError(f"Theta root ABI mismatch: requested {expected}, library exports {observed}")
+    return library.iqgpu_theta_root_categories
+
+
 def check(library, supports_fma, model_states=None):
-    score = CDLL(library).iqgpu_theta_root_categories
+    score = root_symbol(CDLL(library), supports_fma, model_states)
     integer_arguments = 4 + int(supports_fma) + int(model_states is not None)
     score.argtypes = [POINTER(c_double)] * 3 + [POINTER(c_int)] + [c_int] * integer_arguments + [POINTER(c_double)]
     score.restype = c_int
@@ -91,6 +107,22 @@ def check(library, supports_fma, model_states=None):
                     status = score(*operands, width, categories, *rounding, output)
                     assert status == -1, "Invalid tip state must be rejected"
     return verified
+
+
+class ThetaRootAbiTest(unittest.TestCase):
+    def test_missing_abi_query_is_rejected_before_resolving_score_symbol(self):
+        with self.assertRaisesRegex(RuntimeError, "ABI query is missing"):
+            root_symbol(SimpleNamespace(), False)
+
+    def test_wrong_abi_is_rejected_before_resolving_score_symbol(self):
+        library = SimpleNamespace(iqgpu_theta_root_abi_version=Mock(return_value=3))
+        with self.assertRaisesRegex(RuntimeError, "requested 2, library exports 3"):
+            root_symbol(library, True)
+
+    def test_matching_abi_returns_the_score_symbol(self):
+        library = SimpleNamespace(iqgpu_theta_root_abi_version=Mock(return_value=3),
+                                  iqgpu_theta_root_categories=Mock())
+        self.assertIs(root_symbol(library, True, 20), library.iqgpu_theta_root_categories)
 
 
 if __name__ == "__main__":

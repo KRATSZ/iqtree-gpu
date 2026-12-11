@@ -9,7 +9,7 @@
  
  #ifdef _OPENMP
  #include <omp.h>
-@@ -2502,11 +2504,24 @@
+@@ -2507,11 +2509,24 @@
          for (size_t i = 0; i < nmixlen2; i++) all_ddfvec[i] = 0.0;
      }
  
@@ -34,7 +34,7 @@
          size_t ptn_lower = limits[packet_id];
          size_t ptn_upper = limits[packet_id+1];
  
-@@ -2545,8 +2560,8 @@
+@@ -2550,8 +2565,8 @@
                  const double gradient = horizontal_add(first);
                  const double curvature = horizontal_add(second);
                  if (std::isfinite(gradient) && std::isfinite(curvature)) {
@@ -45,7 +45,7 @@
                      if (use_mixture_packets)
                          iqtreeCudaMixtureRecord(IqGpuMixtureStage::derivatives, 0);
                      else
-@@ -2731,8 +2746,8 @@
+@@ -2736,8 +2751,8 @@
                  //shared variables are all mentioned in the reduction clause
                  //Note that, since those variables are now double, the
                  //horizontal_add operations need to be done here.
@@ -56,7 +56,7 @@
                  if (ASC_Lewis) {
                      all_prob_const += horizontal_add(vc_prob_const);
                      all_df_const   += horizontal_add(vc_df_const);
-@@ -2742,6 +2757,10 @@
+@@ -2747,6 +2762,10 @@
  
          } // else isMixlen()
      } // FOR packet

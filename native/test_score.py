@@ -1,33 +1,55 @@
 #!/usr/bin/env python3
 """FP64 native GPU score, gradient and scaling checks."""
 
+from contextlib import redirect_stderr, redirect_stdout
+import ctypes as ct
 from io import StringIO
+import json
 import math
 import os
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
-from score import Likelihood, load_library, make_plan, marginal_derivatives
-from beagle_score import Operation, Phylo, gamma_rates, model, operations_for, transition_matrices
+import score
+from score import Likelihood, Operation as NativeOperation, load_library, make_plan, marginal_derivatives
+from beagle_score import Operation, gamma_rates, model, pointer, transition_matrices
 
 
-@unittest.skipUnless(os.environ.get("IQGPU_LIBRARY"), "IQGPU_LIBRARY was not set")
+def get_test_library(*, require_cuda=False):
+    if "IQGPU_LIBRARY" in os.environ:
+        library = load_library(Path(os.environ["IQGPU_LIBRARY"]))
+    else:
+        here = Path(__file__).resolve().parent
+        path = here / "build/libiqgpu_likelihood.so"
+        if not path.is_file():
+            raise unittest.SkipTest("Set IQGPU_LIBRARY to a built libiqgpu_likelihood.so")
+        library = load_library(path)
+    if require_cuda and (os.environ.get("IQGPU_HOST_MOCK") == "1" or not library.iqgpu_available()):
+        raise unittest.SkipTest("CUDA kernel execution is unavailable")
+    return library
+
+
+def three_tip_plan():
+    return make_plan([Operation(3, 0, -1, 0, 0, 1, 1),
+                      Operation(4, 1, -1, 3, 3, 2, 2)], 3)
+
+
 class NativeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.lib = load_library(Path(os.environ["IQGPU_LIBRARY"]))
+        cls.lib = get_test_library(require_cuda=True)
 
     def test_ambiguous_tree_likelihood_and_edge_derivatives(self):
         args = SimpleNamespace(model="GTR", gtr_rates=[1.2, 3.0, 0.8, 0.9, 2.5, 1.0],
                                gtr_frequencies=[0.27, 0.23, 0.22, 0.28])
         _, pi, sqrt_pi, eigenvalues, eigenvectors = model(args)
         rates = gamma_rates(0.7, 4)
-        ops, lengths, _ = operations_for(Phylo.read(StringIO("(a:0.2,b:0.7,c:1.2);"), "newick"),
-                                         ["a", "b", "c"])
-        plan, slots = make_plan(ops, 3)
+        lengths = [0.2, 0.7, 1.2, 0.0]
+        plan, slots = three_tip_plan()
         root_index = plan[-1].right_matrix
         pattern_weights = np.array([7.0, 3.0])
         masks = np.array([[1, 8], [5, 15], [10, 8]], dtype=np.uint64)
@@ -105,6 +127,26 @@ class NativeTest(unittest.TestCase):
         self.assertAlmostEqual(mixed.first, expected_derivative, places=12)
         self.assertAlmostEqual(mixed.second, -expected_derivative ** 2, places=12)
 
+    def test_underflowing_dominant_category_and_cached_derivatives(self):
+        plan, slots = three_tip_plan()
+        matrices = np.zeros((4, 2, 4, 4))
+        matrices[3] = np.eye(4)
+        matrices[0, :, :, 0] = np.array([1e-180, 1e-150])[:, None]
+        matrices[1] = matrices[0]
+        matrices[2, :, :, 0] = np.array([1., 1e-100])[:, None]
+        d1 = matrices[2] * np.array([2., 3.])[:, None, None]
+        d2 = matrices[2] * np.array([3., 4.])[:, None, None]
+        expected = np.logaddexp(-360 * np.log(10), -400 * np.log(10)) - np.log(2)
+        with Likelihood(self.lib, np.ones((3, 1), dtype=np.uint64), np.ones(1), np.full(4, 0.25),
+                        np.full(2, 0.5), matrices, plan, slots) as context:
+            self.assertLess(abs(context.score().log_likelihood - expected), 1e-12)
+            initial = context.score(d1, d2)
+            cached = context.score(d1, d2)
+            self.assertEqual(bytes(initial), bytes(cached))
+            self.assertLess(abs(cached.log_likelihood - expected), 1e-12)
+            self.assertLess(abs(cached.first - 2.0), 1e-12)
+            self.assertLess(abs(cached.second + 1.0), 1e-12)
+
     def test_scaled_dna_tip_pair_refreshes_after_matrix_update(self):
         operations = [Operation(3, 0, -1, 0, 0, 1, 1), Operation(4, 1, -1, 3, 3, 2, 2)]
         plan, slots = make_plan(operations, 3)
@@ -132,9 +174,10 @@ class NativeTest(unittest.TestCase):
         args = SimpleNamespace(model="GTR", gtr_rates=[1.2, 3.0, 0.8, 0.9, 2.5, 1.0],
                                gtr_frequencies=[0.27, 0.23, 0.22, 0.28])
         _, pi, sqrt_pi, eigenvalues, eigenvectors = model(args)
-        tree = Phylo.read(StringIO("(a:0.2,b:0.7,(c:0.3,d:0.6):1.2);"), "newick")
-        ops, lengths, _ = operations_for(tree, list("abcd"))
-        plan, slots = make_plan(ops, 4)
+        lengths = [0.2, 0.7, 0.3, 0.6, 1.2, 0.0]
+        plan, slots = make_plan([Operation(4, 0, -1, 2, 2, 3, 3),
+                                 Operation(5, 1, -1, 0, 0, 1, 1),
+                                 Operation(6, 2, -1, 5, 5, 4, 4)], 4)
         self.assertGreaterEqual(plan[-1].right, 0)
         focal = plan[-1].right_matrix
         rates = gamma_rates(0.7, 4)
@@ -174,6 +217,117 @@ class NativeTest(unittest.TestCase):
         with Likelihood(self.lib, masks, np.ones(1), pi, np.ones(1), mats, plan, slots) as context:
             result = context.score()
         self.assertAlmostEqual(result.log_likelihood, math.log(2 / states ** 3), places=12)
+
+
+class ArrayBoundaryTest(unittest.TestCase):
+    class Library:
+        def iqgpu_create(self, states, categories, patterns, tips, slots, count, ops, op_count,
+                         masks, weights, pi, mix):
+            self.weights = np.ctypeslib.as_array(weights, shape=(patterns,)).copy()
+            return 1
+
+        def iqgpu_set_matrices(self, handle, values):
+            return 0
+
+        def iqgpu_set_matrix(self, handle, index, values):
+            return 0
+
+        def iqgpu_score(self, handle, first, second, score, site):
+            if site is not None:
+                np.ctypeslib.as_array(site, shape=(4,))[:] = np.arange(4)
+            return 0
+
+        def iqgpu_destroy(self, handle):
+            pass
+
+    def inputs(self, weights):
+        return (np.ones((3, 4), dtype=np.uint64), weights, np.full(4, 0.25), np.array([1.0]),
+                np.zeros((4, 1, 4, 4)), *three_tip_plan())
+
+    def test_strided_inputs_copy_the_selected_elements(self):
+        lib = self.Library()
+        with Likelihood(lib, *self.inputs(np.arange(8., dtype=np.float64)[::2])):
+            np.testing.assert_array_equal(lib.weights, [0, 2, 4, 6])
+
+    def test_dtype_and_shape_are_checked_before_ctypes(self):
+        lib = self.Library()
+        with self.assertRaisesRegex(TypeError, "pattern_weights"):
+            Likelihood(lib, *self.inputs(np.ones(4, dtype=np.float32)))
+        with self.assertRaisesRegex(ValueError, "tip_masks"):
+            Likelihood(lib, *self.inputs(np.ones(3)))
+        with Likelihood(lib, *self.inputs(np.ones(4))) as context:
+            with self.assertRaisesRegex(TypeError, "matrix"):
+                context.update_matrix(0, np.zeros((1, 4, 4), dtype=np.float32))
+            with self.assertRaisesRegex(ValueError, "first"):
+                context.score(np.zeros(16), np.zeros((1, 4, 4)))
+
+    def test_site_output_requires_float64_writable_contiguous_exact_shape(self):
+        with Likelihood(self.Library(), *self.inputs(np.ones(4))) as context:
+            readonly = np.zeros(4)
+            readonly.flags.writeable = False
+            for buffer in (readonly, np.zeros(8)[::2], np.zeros((4, 1)), np.zeros(4, dtype=np.float32)):
+                with self.subTest(dtype=buffer.dtype, shape=buffer.shape, flags=buffer.flags):
+                    with self.assertRaisesRegex((ValueError, TypeError), "site_log_likelihoods"):
+                        context.score(site_log_likelihoods=buffer)
+            output = np.empty(4)
+            context.score(site_log_likelihoods=output)
+            np.testing.assert_array_equal(output, np.arange(4))
+
+    def test_explicit_library_path_must_exist(self):
+        with self.assertRaisesRegex(FileNotFoundError, "does not exist"):
+            load_library(Path(__file__) / "missing.so")
+
+
+class NativeCliTest(unittest.TestCase):
+    argv = ["score", "--alignment", "unused.fa", "--tree", "unused.nwk", "--library", "unused.so",
+            "--backend", "cuda", "--model", "GTR"]
+
+    def test_compact_tips_is_rejected_before_opening_inputs(self):
+        stderr = StringIO()
+        with patch("sys.argv", [*self.argv, "--compact-tips"]), redirect_stderr(stderr):
+            with self.assertRaisesRegex(SystemExit, "2"):
+                score.main()
+        self.assertIn("--compact-tips is a BEAGLE option", stderr.getvalue())
+
+    def test_recompute_matrices_runs_in_every_timed_repeat(self):
+        names = list("abc")
+        data = np.array([[ord(base) for base in "AC"] for _ in names], dtype=np.uint8)
+        ops = [Operation(3, 0, -1, 0, 0, 1, 1), Operation(4, 1, -1, 3, 3, 2, 2)]
+        argv = [*self.argv, "--recompute-matrices", "--chunk-patterns", "1", "--repeats", "2"]
+        output = StringIO()
+        with patch("sys.argv", argv), patch.object(score, "read_tree"), patch.object(
+                score, "alignment_patterns", return_value=(names, data, np.ones(2))), patch.object(
+                score, "operations_for", return_value=(ops, [0.2, 0.7, 1.2, 0.], 4)), patch.object(
+                score, "load_library"), patch.object(score, "Likelihood") as likelihood, patch.object(
+                score, "transition_matrices", wraps=transition_matrices) as recompute, redirect_stdout(output):
+            context = likelihood.return_value.__enter__.return_value
+            context.score.return_value = score.Result(-1, 0, 0)
+            score.main()
+        self.assertEqual(recompute.call_count, 1 + 2 * 2)
+        self.assertEqual(context.matrices.call_count, 2 * 2)
+        self.assertTrue(json.loads(output.getvalue())["recomputed_matrices"])
+
+
+class CApiBoundaryTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.lib = get_test_library()
+
+    def test_bad_weights_and_frequencies_are_rejected_before_cuda(self):
+        if self.lib.iqgpu_runtime_failed():
+            self.skipTest("CUDA runtime had already been disabled")
+        masks = np.ones((2, 1), dtype=np.uint64)
+        ops = (NativeOperation * 1)(NativeOperation(-1, -1, 0, -2, 1))
+        for index, name in enumerate(("pattern weights", "state frequencies", "category weights")):
+            invalid = (-1, np.nan, np.inf, 0) if index else (-1, np.nan, np.inf)
+            for value in invalid:
+                with self.subTest(input=name, value=value):
+                    arrays = [np.ones(1), np.full(4, 0.25), np.ones(1)]
+                    arrays[index][:] = value
+                    handle = self.lib.iqgpu_create(4, 1, 1, 2, 0, 2, ops, len(ops),
+                        masks.ctypes.data_as(ct.POINTER(ct.c_uint64)), *(pointer(a) for a in arrays))
+                    self.assertFalse(handle)
+                    self.assertIn(name, self.lib.iqgpu_error().decode())
 
 
 if __name__ == "__main__":

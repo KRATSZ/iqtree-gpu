@@ -1,7 +1,7 @@
 --- a/native/cuda_likelihood.cu
 +++ b/native/cuda_likelihood.cu
-@@ -789,6 +789,29 @@
-     curvature[pattern] = theta_multiply_add(-gradient, gradient, __dmul_rn(ddf, inverse), fused);
+@@ -1034,6 +1034,29 @@
+     curvature[pattern] = valid ? second : CUDART_NAN;
  }
  
 +// Follow IQ-TREE 3 dotProductVec: four accumulators, then two rounded pair sums.
@@ -30,12 +30,15 @@
  struct ThetaWorkspace {
      DeviceStream stream;
      DeviceBuffer<double> theta, coefficients, invariant, first, curvature;
-@@ -858,5 +881,40 @@
+@@ -1107,5 +1130,44 @@
      }
  }
  
 +int iqgpu_theta_likelihood(const double *theta, const double *coefficients, int patterns, int width,
 +                           int terms, int fused, double *output) {
++    iqgpu::SpectralRootAttempt attempt(patterns, terms, width, 0, 2);
++    if (!attempt.allowed())
++        return -1;
 +    try {
 +        if (!theta || !coefficients || !output || patterns <= 0
 +            || (width != 1 && width != 2 && width != 4 && width != 8)
@@ -61,7 +64,8 @@
 +        return 0;
 +    } catch (const std::exception &error) {
 +        if (spectral_workspace) {
-+            cudaStreamSynchronize(spectral_workspace->stream.value);
++            if (!runtime_unloading.load(std::memory_order_relaxed))
++                cleanup_cuda_error(cudaStreamSynchronize(spectral_workspace->stream.value));
 +            spectral_workspace.reset();
 +        }
 +        last_error = error.what();
@@ -85,13 +89,13 @@
  }
 --- a/native/iqtree/gpu_bridge.cpp
 +++ b/native/iqtree/gpu_bridge.cpp
-@@ -20,12 +20,16 @@
+@@ -23,12 +23,16 @@
  struct Statistics {
      std::atomic<unsigned long> calls{0};
      std::atomic<unsigned long> fallbacks{0};
 +    std::atomic<unsigned long> theta_scores{0};
 +    std::atomic<unsigned long> theta_mismatched_vectors{0};
-     bool trace = std::getenv("IQTREE_CUDA_TRACE") != nullptr;
+     bool trace = cuda_option_enabled("IQTREE_CUDA_TRACE");
  
      ~Statistics() {
          if (trace) {
@@ -102,7 +106,7 @@
          }
      }
  };
-@@ -300,13 +304,37 @@
+@@ -466,13 +470,37 @@
      }
  }
  
@@ -142,7 +146,7 @@
  void iqtreeCudaRecordTheta() {
 --- a/native/iqtree/gpu_bridge.h
 +++ b/native/iqtree/gpu_bridge.h
-@@ -12,3 +12,7 @@
+@@ -18,6 +18,10 @@
  
  bool iqtreeCudaThetaSelected();
  void iqtreeCudaRecordTheta();
@@ -150,3 +154,6 @@
 +bool iqtreeCudaVerifyThetaScore();
 +void iqtreeCudaRecordThetaScore();
 +void iqtreeCudaThetaScoreMismatch();
+ 
+ inline bool cuda_option_enabled(const char *name) {
+     const char *value = std::getenv(name);

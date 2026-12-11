@@ -1,18 +1,40 @@
+diff --git a/main/phyloanalysis.cpp b/main/phyloanalysis.cpp
+index 8b6cce9..c148b82 100644
 --- a/main/phyloanalysis.cpp
 +++ b/main/phyloanalysis.cpp
-@@ -3857,6 +3857,8 @@
+@@ -3542,6 +3542,7 @@ void optimizeConTree(Params &params, IQTree *tree) {
+ }
+ 
+ void runTreeReconstruction(Params &params, IQTree* &iqtree) {
++    PhyloTree::validateResidentOptions();
+ 
+     iqtree->aln->checkAbsentStates("alignment");
+ 
+@@ -3857,6 +3858,10 @@ void runTreeReconstruction(Params &params, IQTree* &iqtree) {
      }
      // restore pruned taxa
      restoreTaxa(*iqtree, saved_dist_mat, pruned_taxa, linked_name);
-+    if (std::getenv("IQTREE_NNI_B1"))
-+        iqtree->runResidentNniProbe();
++    if (const char *b1 = std::getenv("IQTREE_NNI_B1")) {
++        if (std::strcmp(b1, "1") == 0)
++            iqtree->runResidentNniProbe();
++    }
      double search_cpu_time = getCPUTime() - cputime_search_start;
      double search_real_time = getRealTime() - realtime_search_start;
  
+@@ -5171,6 +5176,7 @@ void doSymTest(Alignment *alignment, Params &params) {
+ 
+ void runPhyloAnalysis(Params &params, Checkpoint *checkpoint, IQTree *&tree, Alignment *&alignment, bool align_is_given, ModelCheckpoint *model_info)
+ {
++    PhyloTree::validateResidentOptions();
+     checkpoint->putBool("finished", false);
+     checkpoint->setDumpInterval(params.checkpoint_dump_interval);
+ 
+diff --git a/tree/gpu/cuda_likelihood.cu b/tree/gpu/cuda_likelihood.cu
+index 1d2be07..a60e608 100644
 --- a/tree/gpu/cuda_likelihood.cu
 +++ b/tree/gpu/cuda_likelihood.cu
-@@ -1289,14 +1289,15 @@
-     last_error = error.what();
+@@ -2027,14 +2027,15 @@ int run_mixture(const MixtureDimensions &dimensions, Evaluate evaluate) {
+     return -1;
  }
  
 -__device__ double mixture_dot20(const double *coefficients, const double *values,
@@ -29,15 +51,15 @@
          const int lane = term & 3;
          accumulator[lane] = theta_multiply_add(coefficients[term], values[term * stride], accumulator[lane], fused);
      }
-@@ -1313,6 +1314,7 @@
-     const int *tip;
- };
+@@ -2103,6 +2104,7 @@ MixtureSharedThetaStats &mixture_shared_theta_stats() {
+     return stats;
+ }
  
 +template<int States>
  __global__ void mixture_pruning_kernel(MixtureDeviceSide left, MixtureDeviceSide right,
      const double *inverse, const double *invariant, double *output, std::uint16_t *scale_out,
      int patterns, int width, int categories, int rates_per_component, int inverse_stride,
-@@ -1322,24 +1324,24 @@
+@@ -2112,24 +2114,24 @@ __global__ void mixture_pruning_kernel(MixtureDeviceSide left, MixtureDeviceSide
      if (pattern >= patterns) {
          return;
      }
@@ -45,18 +67,18 @@
 +    const auto terms = categories * States;
      const int lane = pattern % width;
 -    const auto offset = std::size_t(pattern - lane) * terms + category * mixture_states * width + lane;
--    const auto matrix_index = category * mixture_states * mixture_states;
--    const double *left_values = left.tip ? left.values + left.tip[pattern] * terms + category * mixture_states
+-    const auto matrix_index = std::size_t(category) * mixture_states * mixture_states;
+-    const double *left_values = left.tip ? left.values + std::size_t(left.tip[pattern]) * terms + std::size_t(category) * mixture_states
 +    const auto offset = std::size_t(pattern - lane) * terms + category * States * width + lane;
-+    const auto matrix_index = category * States * States;
-+    const double *left_values = left.tip ? left.values + left.tip[pattern] * terms + category * States
++    const auto matrix_index = std::size_t(category) * States * States;
++    const double *left_values = left.tip ? left.values + std::size_t(left.tip[pattern]) * terms + std::size_t(category) * States
                                          : left.values + offset;
--    const double *right_values = right.tip ? right.values + right.tip[pattern] * terms + category * mixture_states
-+    const double *right_values = right.tip ? right.values + right.tip[pattern] * terms + category * States
+-    const double *right_values = right.tip ? right.values + std::size_t(right.tip[pattern]) * terms + std::size_t(category) * mixture_states
++    const double *right_values = right.tip ? right.values + std::size_t(right.tip[pattern]) * terms + std::size_t(category) * States
                                              : right.values + offset;
      const double *left_matrix = left.tip ? nullptr : left.matrices + matrix_index;
      const double *right_matrix = right.tip ? nullptr : right.matrices + matrix_index;
-     const double *invert = inverse + (category / rates_per_component) * inverse_stride;
+     const double *invert = inverse + std::size_t(category / rates_per_component) * inverse_stride;
 -    double product[mixture_states];
 +    double product[States];
      #pragma unroll
@@ -71,7 +93,7 @@
              : right_values[state];
          product[state] = __dmul_rn(a, b);
      }
-@@ -1347,8 +1349,8 @@
+@@ -2137,8 +2139,8 @@ __global__ void mixture_pruning_kernel(MixtureDeviceSide left, MixtureDeviceSide
      double maximum = 0.0;
      double *site = output + offset;
      #pragma unroll
@@ -82,7 +104,7 @@
          site[state * width] = value;
          maximum = fmax(maximum, fabs(value));
      }
-@@ -1357,7 +1359,7 @@
+@@ -2147,7 +2149,7 @@ __global__ void mixture_pruning_kernel(MixtureDeviceSide left, MixtureDeviceSide
          unsigned int scale = (left.tip ? 0 : left.scale[index]) + (right.tip ? 0 : right.scale[index]);
          // The upstream cherry path has no scaling pass.
          if ((!left.tip || !right.tip) && maximum < floor && invariant[pattern] == 0.0) {
@@ -91,16 +113,16 @@
                  site[state * width] = ldexp(site[state * width], scale_exp);
              ++scale;
          }
-@@ -1448,7 +1450,7 @@
+@@ -2440,7 +2442,7 @@ int iqgpu_mixture_prune(const IqGpuMixtureSide *left, const IqGpuMixtureSide *ri
              MixtureDeviceSide b{work.right.get(), work.right_matrices.get(), work.right_scale.get(),
-                                 right->tips ? work.right_tips.get() : nullptr};
+                                 cached_right_tips ? cached_right_tips + offset : (right->tips ? work.right_tips.get() : nullptr)};
              const int blocks = (count - 1) / mixture_threads + 1;
 -            mixture_pruning_kernel<<<dim3(blocks, categories), mixture_threads, 0, stream>>>(
 +            mixture_pruning_kernel<mixture_states><<<dim3(blocks, categories), mixture_threads, 0, stream>>>(
-                 a, b, work.coefficients.get(), work.invariant.get(), work.output.get(), work.output_scale.get(),
-                 count, width, categories, rates_per_component, inverse_stride, fused != 0, safe != 0, floor, scale_exp);
+                 a, b, device_inverse, tile_invariant, work.output.get(), work.output_scale.get(),
+                 count, width, categories, rates_per_component, inverse_stride, fused != 0, safe != 0, floor, scale_exp, work.numeric_error.get());
              check(cudaGetLastError(), "launch mixture pruning");
-@@ -1602,24 +1604,44 @@
+@@ -2719,24 +2721,44 @@ struct ResidentInput {
      }
  };
  
@@ -146,13 +168,12 @@
 -          patterns(std::min(end, patterns) - begin), categories(categories), tips(tips) {
 +          patterns(std::min(end, patterns) - begin), categories(categories), tips(tips), model_states(model_states) {
          check(cudaGetDevice(&device), "get resident shard device");
-         const auto partial_bytes = pc / global_stride * stride * sizeof(double);
-         const auto scale_bytes = sc / global_stride * stride * sizeof(std::uint16_t);
-@@ -1650,15 +1672,45 @@
+         const auto partial_bytes = checked_elements({pc / std::size_t(global_stride), std::size_t(stride), sizeof(double)});
+         const auto scale_bytes = checked_elements({sc / std::size_t(global_stride), std::size_t(stride), sizeof(std::uint16_t)});
+@@ -2767,15 +2789,45 @@ struct ResidentFit {
              "partial_bytes=%zu scale_bytes=%zu theta_bytes=%zu tip_bytes=%zu site_budget_bytes=%zu\n",
              ordinal, device, begin, stride, this->patterns, pc / (std::size_t(global_stride) * terms()),
              partial_bytes, scale_bytes, theta_bytes, tip_bytes, site_bytes);
--    }
 +        if (trial_partials) {
 +            nni.reset(new ResidentNniScratch(trial_partials, trial_scales, stride, terms(), categories));
 +            std::fprintf(stderr,
@@ -160,13 +181,13 @@
 +                ordinal, 3 * theta_bytes + std::size_t(stride)
 +                    * ((2 * categories + 1) * sizeof(std::uint16_t) + sizeof(double)));
 +        }
-+    }
-+
+     }
+ 
 +    bool trial_active() const { return nni && nni->trial; }
 +    double *trial_theta() { return trial_active() ? nni->theta.get() : theta.get(); }
 +    double *trial_logs() { return trial_active() ? nni->log_sites.get() : log_sites.get(); }
 +    std::uint16_t *trial_scales() { return trial_active() ? nni->theta_scales.get() : theta_scales.get(); }
- 
++
      double *partial(const double *host, int count) {
 +        if (trial_active()) {
 +            const auto address = reinterpret_cast<std::uintptr_t>(host);
@@ -195,7 +216,7 @@
          return resident_slice(host_scales, scale_count, scales.get(), host,
              std::size_t(global_stride) * categories, std::size_t(begin) * categories,
              std::size_t(stride) * categories, std::size_t(count) * categories);
-@@ -1670,7 +1722,7 @@
+@@ -2787,7 +2839,7 @@ struct ResidentFit {
          return tip_states.get() + std::size_t(id) * stride + offset;
      }
  
@@ -204,7 +225,7 @@
  };
  
  struct ResidentLayout {
-@@ -1743,21 +1795,21 @@
+@@ -2898,21 +2950,21 @@ __global__ void resident_theta_scales(const std::uint16_t *first, const std::uin
  __global__ void resident_theta_values(const double *first, const std::uint16_t *first_scale,
      const double *second, const std::uint16_t *second_scale, const int *tips,
      const double *tip_values, const std::uint16_t *minimums, int patterns, int width,
@@ -220,7 +241,7 @@
 +    const int terms = categories * states;
 +    const auto index = std::size_t(site - lane) * terms + category * states * width + lane;
      const auto scale_i = std::size_t(site) * categories + category;
-     const auto scale = static_cast<std::uint16_t>(first_scale[scale_i] + (second_scale ? second_scale[scale_i] : 0));
+     const auto scale = resident_category_scale(first_scale, second_scale, scale_i);
      const unsigned int smallest = minimums[site];
      const int mixes = categories / rates_per_component;
      const double *other = second ? second + index
@@ -231,7 +252,7 @@
          const double a = first[index + state * width];
          double result = __dmul_rn(a, other[state * (second ? width : 1)]);
          if (scale == smallest + 1)
-@@ -1870,15 +1922,18 @@
+@@ -3034,15 +3086,19 @@ bool iqgpu_resident_ordered() {
      return resident_fit && resident_fit->ordered;
  }
  
@@ -239,46 +260,44 @@
 +int iqgpu_resident_plan_slots(int stride, int tips, int shards, int minimum,
 +    int states, int categories, bool nni, int *slots) {
      return resident_call([&] {
-         if (stride <= 0 || tips <= 0 || minimum <= 0 || *slots < minimum)
+-        if (!slots || stride <= 0 || tips <= 0 || minimum <= 0 || *slots < minimum)
++        if (!slots || stride <= 0 || tips < 3 || minimum <= 0 || minimum > tips - 2 || *slots < minimum
++            || states <= 0 || categories <= 0 || shards <= 0)
              throw std::invalid_argument("Invalid resident slot plan");
          constexpr std::size_t mib = 1024 * 1024;
 -        constexpr std::size_t terms_bytes = 240 * mixture_states * sizeof(double);
 -        constexpr std::size_t slot_bytes = terms_bytes + 240 * sizeof(std::uint16_t);
-+        const std::size_t terms_bytes = std::size_t(states) * categories * sizeof(double);
++        const std::size_t terms_bytes = checked_elements({std::size_t(states), std::size_t(categories), sizeof(double)});
 +        const std::size_t slot_bytes = terms_bytes + categories * sizeof(std::uint16_t);
 +        const std::size_t workspace = nni ? 2 * slot_bytes + terms_bytes + sizeof(double) + sizeof(std::uint16_t) : 0;
          const std::size_t base_per_pattern =
              terms_bytes + tips * sizeof(int) + 3 * sizeof(double) + sizeof(std::uint16_t);
 +        const std::size_t booked_workspace = nni ? 3 * slot_bytes : 0;
-         std::size_t free_device, total;
-         check(cudaMemGetInfo(&free_device, &total), "query resident CUDA memory");
-         std::size_t budget = free_device;
-@@ -1891,7 +1946,8 @@
-         }
+         std::size_t configured_budget = std::numeric_limits<std::size_t>::max();
+         if (const char *setting = std::getenv("IQTREE_RESIDENT_DEVICE_BUDGET_MIB")) {
+             if (*setting < '0' || *setting > '9')
+@@ -3059,7 +3115,7 @@ int iqgpu_resident_plan_slots(int stride, int tips, int shards, int minimum, int
+         const std::size_t budget = std::min(free_device, configured_budget);
          // Allow for CUDA allocation granularity, model tables and worker scratch.
          const std::size_t reserve = (512 + 8 * std::size_t(shards)) * mib;
--        const std::size_t base = std::size_t(stride) * base_per_pattern;
-+        // Charge the dedicated trial workspace within the stage-A slot envelope.
-+        const std::size_t base = std::size_t(stride) * (base_per_pattern + std::max(workspace, booked_workspace));
-         const std::size_t minimum_bytes = base + reserve + std::size_t(minimum) * stride * slot_bytes;
-         if (budget < minimum_bytes) {
-             throw std::runtime_error("Resident shards need " + std::to_string(minimum_bytes)
-@@ -1899,8 +1955,13 @@
-                 + std::to_string(budget) + " bytes. Resident shards are simultaneously allocated.");
+-        const std::size_t base = checked_elements({std::size_t(stride), base_per_pattern});
++        const std::size_t base = checked_elements({std::size_t(stride), base_per_pattern + std::max(workspace, booked_workspace)});
+         const std::size_t per_slot = checked_elements({std::size_t(stride), slot_bytes});
+         const std::size_t minimum_slots = checked_elements({std::size_t(minimum), per_slot});
+         if (base > SIZE_MAX - reserve || minimum_slots > SIZE_MAX - base - reserve)
+@@ -3072,7 +3128,10 @@ int iqgpu_resident_plan_slots(int stride, int tips, int shards, int minimum, int
          }
          const int requested = *slots;
-+        if (nni && requested < minimum + 3)
-+            throw std::invalid_argument("B1 needs three likelihood slot equivalents beyond the incumbent minimum");
-         const auto fit_slots = (budget - base - reserve) / (std::size_t(stride) * slot_bytes);
+         const auto fit_slots = (budget - base - reserve) / per_slot;
 -        *slots = std::min(std::size_t(requested), fit_slots);
-+        *slots = std::min(std::size_t(requested - (nni ? 3 : 0)), fit_slots);
++        *slots = std::min(std::size_t(std::min(requested, tips - 2)), fit_slots);
 +        if (nni)
-+            std::fprintf(stderr, "IQTREE_NNI_SLOT_PLAN base=%d total_slots=%d temp_bytes=%zu\n",
-+                         *slots, *slots + 3, workspace * stride);
++            std::fprintf(stderr, "IQTREE_NNI_SLOT_PLAN regular=%d total=%d trial_equivalents=3\n",
++                         *slots, *slots + 3);
          std::fprintf(stderr,
              "IQTREE_RESIDENT_PLAN free_bytes=%zu total_bytes=%zu budget_bytes=%zu reserve_bytes=%zu "
              "stride=%d requested_slots=%d slots=%d minimum_slots=%d slot_bytes_per_pattern=%zu "
-@@ -1913,9 +1974,12 @@
+@@ -3085,9 +3144,12 @@ int iqgpu_resident_plan_slots(int stride, int tips, int shards, int minimum, int
  int iqgpu_resident_bind(const double *partials, std::size_t partial_count,
      const std::uint16_t *scales, std::size_t scale_count, int stride, int patterns,
      int categories, int tips, const int *tip_states, int shards, int packets,
@@ -290,25 +309,32 @@
 +        const bool supported = (model_states == 20 && categories == 240)
 +            || (model_states == 4 && categories == 4 && trial_partials);
 +        if (resident_fit || !partials || !scales || !tip_states || !supported || patterns <= 0
-             || stride < patterns || tips <= 0 || (shards && (!packet_bounds || packets < shards)))
+             || stride < patterns || tips <= 0 || !partial_count || !scale_count)
              throw std::invalid_argument("Expected one safe C60+G4 tree with resident slots");
-         const int count = std::max(1, shards);
-@@ -1941,7 +2005,8 @@
-             if (end <= begin || (index + 1 < count && end >= patterns))
-                 throw std::invalid_argument("Requested resident shards do not fit the canonical packets");
+         const auto state_count = checked_elements({std::size_t(tips), std::size_t(stride)});
+@@ -3097,7 +3159,7 @@ int iqgpu_resident_bind(const double *partials, std::size_t partial_count,
+             throw std::invalid_argument("Negative resident tip state");
+         if (shards != 0 && shards != 1 && shards != 2 && shards != 4)
+             throw std::invalid_argument("Invalid resident shard count");
+-        if (partial_count % checked_elements({std::size_t(stride), std::size_t(categories), mixture_states})
++        if (partial_count % checked_elements({std::size_t(stride), std::size_t(categories), std::size_t(model_states)})
+             || scale_count % checked_elements({std::size_t(stride), std::size_t(categories)}))
+             throw std::invalid_argument("Invalid resident slot stride");
+ 
+@@ -3111,7 +3173,8 @@ int iqgpu_resident_bind(const double *partials, std::size_t partial_count,
+         for (std::size_t index = 0; index < cuts.size(); ++index) {
+             const int end = int(cuts[index]);
              layout->shards.emplace_back(new ResidentFit(partials, partial_count, scales, scale_count,
--                stride, begin, end, patterns, categories, tips, tip_states, index));
-+                stride, begin, end, patterns, categories, tips, tip_states, index, model_states,
+-                stride, begin, end, patterns, categories, tips, tip_states, int(index)));
++                stride, begin, end, patterns, categories, tips, tip_states, int(index), model_states,
 +                trial_partials, trial_scales));
              begin = end;
          }
          resident_fit = std::move(layout);
-@@ -1951,6 +2016,81 @@
- void iqgpu_resident_free(const double *partials) {
-     if (resident_fit && resident_fit->host_partials == partials)
-         resident_fit.reset();
-+}
-+
+@@ -3126,6 +3189,81 @@ void iqgpu_resident_free(const double *partials) {
+     }
+ }
+ 
 +int iqgpu_resident_nni_begin(std::uint64_t trial) {
 +    return resident_call([&] {
 +        if (!resident_fit || !trial)
@@ -351,7 +377,7 @@
 +
 +int iqgpu_resident_nni_commit(int candidate) {
 +    return resident_call([&] {
-+        if (!resident_fit || candidate < 0 || candidate > 1)
++        if (!resident_fit || candidate < 0 || candidate > 1 || !resident_fit->shards.front()->nni)
 +            throw std::invalid_argument("Invalid B1 commit");
 +        const auto epoch = resident_fit->shards.front()->nni->validated[candidate];
 +        for (const auto &fit : resident_fit->shards) {
@@ -382,10 +408,21 @@
 +            std::fprintf(stderr, "IQTREE_NNI_DISCARD shard=%zu epoch=0 scratch_active=0 validated=0\n", i);
 +        }
 +    });
- }
- 
++}
++
  int iqgpu_resident_prepare(const double *inverse, int inverse_count, const double *tip_values,
-@@ -1983,17 +2123,25 @@
+     int tip_value_count, const double *weights, const double *invariant, int patterns) {
+     const int status = resident_call([&] {
+@@ -3161,7 +3299,7 @@ int iqgpu_resident_prune(const IqGpuMixtureSide *left, int left_tip,
+             return;
+         auto &fit = get_resident_fit(offset, patterns, width);
+         if (!left || !right || !output || !output_scale || rates_per_component <= 0
+-            || fit.categories % rates_per_component || inverse_stride < mixture_states * mixture_states
++            || fit.categories % rates_per_component || inverse_stride < fit.model_states * fit.model_states
+             || state_count <= 0 || !fit.inverse.device.get() || !fit.invariant.device.get())
+             throw std::invalid_argument("Invalid resident pruning inputs");
+         auto &packet = get_resident_packet();
+@@ -3172,17 +3310,25 @@ int iqgpu_resident_prune(const IqGpuMixtureSide *left, int left_tip,
                  input.upload(std::size_t(state_count) * fit.terms(), side.values, stream);
                  return MixtureDeviceSide{input.get(), nullptr, nullptr, fit.tip(leaf, offset)};
              }
@@ -400,23 +437,23 @@
 -        mixture_pruning_kernel<<<dim3(blocks, fit.categories), mixture_threads, 0, stream>>>(
 -            a, b, fit.inverse.device.get(), fit.invariant.device.get() + offset,
 -            fit.partial(output, patterns), fit.scale(output_scale, patterns), patterns, width,
--            fit.categories, rates_per_component, inverse_stride, fused != 0, true, floor, scale_exp);
+-            fit.categories, rates_per_component, inverse_stride, fused != 0, true, floor, scale_exp, packet.numeric_error.get());
 +        auto *partial = fit.partial(output, patterns);
 +        auto *scale = fit.scale(output_scale, patterns);
 +        const dim3 grid(blocks, fit.categories);
 +        if (fit.model_states == 4) {
 +            mixture_pruning_kernel<4><<<grid, mixture_threads, 0, stream>>>(
 +                a, b, fit.inverse.device.get(), fit.invariant.device.get() + offset, partial, scale,
-+                patterns, width, fit.categories, rates_per_component, inverse_stride, fused != 0, true, floor, scale_exp);
++                patterns, width, fit.categories, rates_per_component, inverse_stride, fused != 0, true, floor, scale_exp, packet.numeric_error.get());
 +        } else {
 +            mixture_pruning_kernel<20><<<grid, mixture_threads, 0, stream>>>(
 +                a, b, fit.inverse.device.get(), fit.invariant.device.get() + offset, partial, scale,
-+                patterns, width, fit.categories, rates_per_component, inverse_stride, fused != 0, true, floor, scale_exp);
++                patterns, width, fit.categories, rates_per_component, inverse_stride, fused != 0, true, floor, scale_exp, packet.numeric_error.get());
 +        }
          check(cudaGetLastError(), "launch resident mixture pruning");
+         resident_numeric_finish(packet);
      });
- }
-@@ -2008,15 +2156,15 @@
+@@ -3204,7 +3350,7 @@ int iqgpu_resident_theta(const double *first, const std::uint16_t *first_scale,
          const auto *b = second ? fit.partial(second, patterns) : nullptr;
          const auto *scale_a = fit.scale(first_scale, patterns);
          const auto *scale_b = second ? fit.scale(second_scale, patterns) : nullptr;
@@ -424,8 +461,9 @@
 +        auto *minimums = fit.trial_scales() + offset;
          const int blocks = (patterns - 1) / mixture_threads + 1;
          resident_theta_scales<<<blocks, mixture_threads, 0, stream>>>(
-             scale_a, scale_b, patterns, fit.categories, minimums);
-         check(cudaGetLastError(), "launch resident theta scales");
+             scale_a, scale_b, patterns, fit.categories, minimums, packet.numeric_error.get());
+@@ -3212,8 +3358,8 @@ int iqgpu_resident_theta(const double *first, const std::uint16_t *first_scale,
+         resident_numeric_finish(packet);
          resident_theta_values<<<dim3(blocks, fit.categories), mixture_threads, 0, stream>>>(
              a, scale_a, b, scale_b, tip >= 0 ? fit.tip(tip, offset) : nullptr, fit.tip_values.device.get(),
 -            minimums, patterns, width, fit.categories, rates_per_component, floor,
@@ -435,7 +473,7 @@
          check(cudaGetLastError(), "launch resident theta");
          // Packet ownership may move to another host worker on the next derivative call.
          check(cudaStreamSynchronize(stream), "publish resident theta");
-@@ -2034,7 +2182,7 @@
+@@ -3240,7 +3386,7 @@ int iqgpu_resident_derivatives(const double *coefficients, int offset, int patte
          packet.second.reserve(patterns);
          const int blocks = (patterns - 1) / mixture_threads + 1;
          theta_sites_kernel<<<blocks, mixture_threads, 0, stream>>>(
@@ -444,7 +482,7 @@
              fit.invariant.device.get() + offset, patterns, width, fit.terms(), fused != 0,
              packet.first.get(), packet.second.get());
          check(cudaGetLastError(), "launch resident derivatives");
-@@ -2063,14 +2211,14 @@
+@@ -3280,14 +3426,14 @@ int iqgpu_resident_root(const double *first, const std::uint16_t *first_scale,
          if (tip >= 0) {
              theta_root_categories_kernel<true><<<blocks, mixture_threads, 0, stream>>>(
                  a, nullptr, packet.coefficients.get(), fit.tip(tip, offset), patterns, width,
@@ -461,8 +499,8 @@
 +        auto *sites = fit.trial_logs() + offset;
          resident_root_logs<<<blocks, mixture_threads, 0, stream>>>(packet.first.get(),
              fit.scale(first_scale, patterns), second ? fit.scale(second_scale, patterns) : nullptr,
-             fit.invariant.device.get() + offset, patterns, width, fit.categories, floor, log_floor, sites);
-@@ -2100,13 +2248,13 @@
+             fit.invariant.device.get() + offset, patterns, width, fit.categories, floor, log_floor, sites, packet.numeric_error.get());
+@@ -3326,13 +3472,13 @@ int iqgpu_resident_buffered(const double *coefficients, int offset, int patterns
              auto &fit = *shards[index];
              const int count = std::min(fit.stride, patterns - fit.begin);
              const int blocks = (count - 1) / mixture_threads + 1;
@@ -479,7 +517,7 @@
                  std::min(count, fit.patterns), width, true, packet.totals.get(),
                  shards.size() > 1 ? packet.carry.get() : nullptr, index + 1 == shards.size());
              check(cudaGetLastError(), "launch ordered buffered scalar reduction");
-@@ -2125,7 +2273,7 @@
+@@ -3351,7 +3497,7 @@ int iqgpu_resident_download_sites(double *target, int patterns) {
          for (const auto &fit : resident_fit->shards) {
              const int count = std::max(0, std::min(fit->patterns, patterns - fit->begin));
              if (count) {
@@ -488,47 +526,55 @@
                      cudaMemcpyDeviceToHost), "download requested shard site likelihoods");
              }
          }
+diff --git a/tree/gpu/gpu_bridge.cpp b/tree/gpu/gpu_bridge.cpp
+index 3b8fe6d..cfcc412 100644
 --- a/tree/gpu/gpu_bridge.cpp
 +++ b/tree/gpu/gpu_bridge.cpp
-@@ -504,7 +504,7 @@
- }
- 
+@@ -702,7 +702,7 @@ void iqtreeCudaRecordThetaPacket() {
  bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result) {
--    if (iqtreeCudaThetaSelected(&tree)) {
-+    if (iqtreeCudaResidentSelected() || iqtreeCudaThetaSelected(&tree)) {
+     if (!iqtreeCudaWorkloadAllowed(&tree))
+         return false;
+-    if (iqtreeCudaWorkloadAllowed(&tree, true) && iqtreeCudaThetaSelected(&tree)) {
++    if (tree.residentLikelihoodActive() || (iqtreeCudaWorkloadAllowed(&tree, true) && iqtreeCudaThetaSelected(&tree))) {
          return false;
      }
      if (!cudaRequested() || !edge || !dad || !edge->node
-@@ -759,6 +759,14 @@
-     return enabled;
+@@ -1167,3 +1167,16 @@ bool iqtreeCudaResidentSelected() {
+ bool iqtreeCudaResidentBackendAllowed() {
+     return cudaRequested();
  }
- 
++
 +bool iqtreeCudaNniSelected() {
 +    static const bool enabled = [] {
-+        const char *setting = std::getenv("IQTREE_NNI_B1");
-+        return setting && (!std::strcmp(setting, "resident") || !std::strcmp(setting, "fault"));
++        const char *value = std::getenv("IQTREE_NNI_B1");
++        if (!value || std::strcmp(value, "0") == 0)
++            return false;
++        if (std::strcmp(value, "1") == 0)
++            return true;
++        outError("IQTREE_NNI_B1 must be 0 or 1");
++        return false;
 +    }();
 +    return enabled;
 +}
-+
- void iqtreeCudaResidentRequire(int status) {
-     if (status != 0)
-         outError(std::string("CUDA resident fixed fit: ") + iqgpu_error());
+diff --git a/tree/gpu/gpu_bridge.h b/tree/gpu/gpu_bridge.h
+index 0ccf022..82494dd 100644
 --- a/tree/gpu/gpu_bridge.h
 +++ b/tree/gpu/gpu_bridge.h
-@@ -24,6 +24,7 @@
- enum class IqGpuMixtureStage { prune, root, derivatives, buffered };
- bool iqtreeCudaMixtureSelected();
+@@ -50,6 +50,7 @@ enum class IqGpuMixtureStage { prune, root, derivatives, buffered };
+ bool iqtreeCudaMixtureSelected(PhyloTree *tree);
  bool iqtreeCudaResidentSelected();
+ bool iqtreeCudaResidentBackendAllowed();
 +bool iqtreeCudaNniSelected();
- void iqtreeCudaResidentRequire(int status);
  void iqtreeCudaMixtureRecord(IqGpuMixtureStage stage, int status);
  
+ #include <cstddef>
+diff --git a/tree/gpu/likelihood_api.h b/tree/gpu/likelihood_api.h
+index c0067cf..63af2f4 100644
 --- a/tree/gpu/likelihood_api.h
 +++ b/tree/gpu/likelihood_api.h
-@@ -70,12 +70,18 @@
- // One fixed-tree fit. Host partial pointers identify slots without reading their values.
- extern "C" {
+@@ -90,12 +90,18 @@ extern "C" {
+ enum { IQGPU_RESIDENT_SCALE_OVERFLOW = -2 };
+ 
  int iqgpu_resident_shard_count(int *count);
 -int iqgpu_resident_plan_slots(int stride, int tips, int shards, int minimum, int *slots);
 +int iqgpu_resident_plan_slots(int stride, int tips, int shards, int minimum,
@@ -547,6 +593,8 @@
  void iqgpu_resident_free(const double *partials);
  int iqgpu_resident_prepare(const double *inverse, int inverse_count, const double *tip_values,
      int tip_value_count, const double *weights, const double *invariant, int patterns);
+diff --git a/tree/memslot.cpp b/tree/memslot.cpp
+index cca203f..d8cf3d6 100644
 --- a/tree/memslot.cpp
 +++ b/tree/memslot.cpp
 @@ -24,6 +24,7 @@
@@ -557,7 +605,7 @@
  
  void MemSlotVector::init(PhyloTree *tree, int num_slot) {
      if (Params::getInstance().lh_mem_save != LM_MEM_SAVE)
-@@ -130,6 +131,22 @@
+@@ -130,6 +131,22 @@ bool MemSlotVector::locked(PhyloNeighbor *nei) {
          return true;
  }
  
@@ -580,7 +628,7 @@
  int MemSlotVector::allocate(PhyloNeighbor *nei) {
      if (Params::getInstance().lh_mem_save != LM_MEM_SAVE)
          return -1;
-@@ -149,7 +166,7 @@
+@@ -149,7 +166,7 @@ int MemSlotVector::allocate(PhyloNeighbor *nei) {
  
      // no free slot found, find an unlocked slot with minimal size
      for (iterator it = begin(); it != end(); it++)
@@ -589,9 +637,11 @@
              best = it;
              min_size = it->nei->size;
              // 2 is the minimum size
+diff --git a/tree/memslot.h b/tree/memslot.h
+index e69d5ca..e8e20c6 100644
 --- a/tree/memslot.h
 +++ b/tree/memslot.h
-@@ -60,6 +60,10 @@
+@@ -60,6 +60,10 @@ public:
      /** test if the memory assigned to nei is locked or not */
      bool locked(PhyloNeighbor *nei);
  
@@ -602,74 +652,55 @@
      /** allocate free or unlocked memory to nei */
      int allocate(PhyloNeighbor *nei);
  
+diff --git a/tree/phylokernelnew.h b/tree/phylokernelnew.h
+index 4922bbc..700be14 100644
 --- a/tree/phylokernelnew.h
 +++ b/tree/phylokernelnew.h
-@@ -1393,10 +1393,12 @@
- 	}
- 
- #ifdef IQTREE_CUDA_THETA
+@@ -1398,7 +1398,8 @@ void PhyloTree::computePartialLikelihoodGenericSIMD(TraversalInfo &info
+     const bool resident = residentLikelihoodActive();
+     if (resident && (ptn_lower == ptn_upper || resident_status.load(std::memory_order_relaxed)))
+         return;
 -    if (!SITE_MODEL && nstates == 20 && model->getNMixtures() > 1 && ncat_mix <= 1024
-+    const bool resident_dna = iqtreeCudaResidentSelected() && iqtreeCudaNniSelected()
-+        && nstates == 4 && ncat_mix == 4 && model->getNMixtures() == 1;
-+    if (!SITE_MODEL && ((nstates == 20 && model->getNMixtures() > 1 && ncat_mix <= 1024
-+                        && iqtreeCudaMixtureSelected()) || resident_dna)
++    const bool resident_dna = resident && nstates == 4 && ncat_mix == 4 && model->getNMixtures() == 1;
++    if (!SITE_MODEL && ((nstates == 20 && model->getNMixtures() > 1 && ncat_mix <= 1024) || resident_dna)
          && node->degree() == 3 && model_factory->getASC() == ASC_NONE
--        && ptn_lower < ptn_upper && ptn_upper - ptn_lower <= std::size_t(std::numeric_limits<int>::max())
--        && iqtreeCudaMixtureSelected()) {
-+        && ptn_lower < ptn_upper && ptn_upper - ptn_lower <= std::size_t(std::numeric_limits<int>::max())) {
-         static thread_local std::vector<int> left_tips;
-         static thread_local std::vector<int> right_tips;
-         const auto count = ptn_upper - ptn_lower;
-@@ -2486,20 +2488,22 @@
-     const auto packet_sites = use_mixture_packets ? iqgpu_mixture_sites : iqgpu_theta_sites;
-     const bool resident = iqtreeCudaResidentSelected();
-     const bool ordered_resident = resident && iqgpu_resident_ordered();
-+    const bool resident_dna = resident && iqtreeCudaNniSelected()
-+        && nstates == 4 && ncat_mix == 4 && model->getNMixtures() == 1;
-     std::vector<double> packet_gradient, packet_curvature;
-     if (ordered_resident) {
-         packet_gradient.resize(num_packets);
-         packet_curvature.resize(num_packets);
+         && ptn_lower < ptn_upper && ptn_upper - ptn_lower <= std::size_t(std::numeric_limits<int>::max())
+         && (resident || iqtreeCudaMixtureSelected(this))) {
+@@ -2514,7 +2515,9 @@ void PhyloTree::computeLikelihoodDervGenericSIMD(PhyloNeighbor *dad_branch, Phyl
+         recordResidentLikelihood(-1, "resident packet totals");
+         return;
      }
-     if (resident) {
--        if (!use_mixture_packets || !SAFE_NUMERIC)
--            outError("Resident fixed fit requires safe mixture derivatives");
-+        if ((!use_mixture_packets && !resident_dna) || !SAFE_NUMERIC)
-+            outError("Resident fixed fit requires safe spectral derivatives");
-         iqtreeCudaResidentRequire(iqgpu_resident_prepare(model->getInverseEigenvectors(),
+-    if (resident && (!SAFE_NUMERIC || nstates != 20 || ncat_mix != 240
++    const bool resident_model = (nstates == 20 && ncat_mix == 240)
++        || (nstates == 4 && ncat_mix == 4 && model->getNMixtures() == 1);
++    if (resident && (!SAFE_NUMERIC || !resident_model
+         || !recordResidentLikelihood(iqgpu_resident_prepare(model->getInverseEigenvectors(),
              int(model->getNMixtures() * get_safe_upper_limit(nstates) * nstates), tip_partial_lh,
-             int((aln->STATE_UNKNOWN + 1) * model->getNMixtures() * nstates), ptn_freq, ptn_invar, int(nptn)));
-     }
-     std::vector<double> packet_coefficients;
--    if (use_cuda_packets || use_mixture_packets) {
-+    if (use_cuda_packets || use_mixture_packets || resident_dna) {
-         packet_coefficients.resize(3 * block);
-         std::copy(val0, val0 + block, packet_coefficients.begin());
-         std::copy(val1, val1 + block, packet_coefficients.begin() + block);
-@@ -3002,8 +3006,10 @@
+             int((aln->STATE_UNKNOWN + 1) * model->getNMixtures() * nstates), ptn_freq, ptn_invar, int(nptn)),
+@@ -3059,7 +3062,9 @@ double PhyloTree::computeLikelihoodBranchGenericSIMD(PhyloNeighbor *dad_branch,
+     const auto score_root = gpu_mixture_root ? iqgpu_mixture_root : iqgpu_theta_root_categories;
      const bool verify_root = gpu_root && iqtreeCudaVerifyThetaScore();
-     const bool resident = iqtreeCudaResidentSelected();
-     if (resident) {
--        if (!gpu_mixture_root || !SAFE_NUMERIC || !save_log_value)
--            outError("Resident fixed fit requires safe mixture scoring with log output");
-+        const bool resident_dna = iqtreeCudaNniSelected() && nstates == 4 && ncat_mix == 4
-+            && model->getNMixtures() == 1 && !SITE_MODEL;
-+        if ((!gpu_mixture_root && !resident_dna) || !SAFE_NUMERIC || !save_log_value)
-+            outError("Resident fixed fit requires safe spectral scoring with log output");
-         iqtreeCudaResidentRequire(iqgpu_resident_prepare(model->getInverseEigenvectors(),
+     const bool resident = residentLikelihoodActive();
+-    if (resident && (!SAFE_NUMERIC || !save_log_value || nstates != 20 || ncat_mix != 240
++    const bool resident_model = (nstates == 20 && ncat_mix == 240)
++        || (nstates == 4 && ncat_mix == 4 && model->getNMixtures() == 1);
++    if (resident && (!SAFE_NUMERIC || !save_log_value || !resident_model
+         || !recordResidentLikelihood(iqgpu_resident_prepare(model->getInverseEigenvectors(),
              int(model->getNMixtures() * get_safe_upper_limit(nstates) * nstates), tip_partial_lh,
-             int((aln->STATE_UNKNOWN + 1) * model->getNMixtures() * nstates), ptn_freq, ptn_invar, int(nptn)));
-@@ -3692,7 +3698,9 @@
+             int((aln->STATE_UNKNOWN + 1) * model->getNMixtures() * nstates), ptn_freq, ptn_invar, int(nptn)),
+@@ -3763,7 +3768,9 @@ double PhyloTree::computeLikelihoodFromBufferGenericSIMD()
  
  #ifdef IQTREE_CUDA_THETA
-     if (iqtreeCudaResidentSelected()) {
--        if (SITE_MODEL || nstates != 20 || ncat_mix != 240 || ASC_type != ASC_NONE)
+     if (residentLikelihoodActive()) {
+-        if (SITE_MODEL || nstates != 20 || ncat_mix != 240 || ASC_type != ASC_NONE) {
 +        const bool supported = (nstates == 20 && ncat_mix == 240)
-+            || (iqtreeCudaNniSelected() && nstates == 4 && ncat_mix == 4);
-+        if (SITE_MODEL || !supported || ASC_type != ASC_NONE)
-             outError("Resident fixed fit encountered an unsupported buffered score");
-         double score;
-         iqtreeCudaResidentRequire(iqgpu_resident_buffered(val0, 0, int(nptn), int(VectorClass::size()),
++            || (nstates == 4 && ncat_mix == 4 && model->getNMixtures() == 1);
++        if (SITE_MODEL || !supported || ASC_type != ASC_NONE) {
+             recordResidentLikelihood(-1, "resident buffered model");
+             return 0;
+         }
+diff --git a/tree/phylotree.cpp b/tree/phylotree.cpp
+index 6740af1..0fd5261 100644
 --- a/tree/phylotree.cpp
 +++ b/tree/phylotree.cpp
 @@ -31,6 +31,7 @@
@@ -678,80 +709,89 @@
  #include <limits>
 +#include <tuple>
  #ifdef IQTREE_BENCH_LIKELIHOOD
+ #include <atomic>
  #include <chrono>
- #include <cstdio>
-@@ -989,13 +990,19 @@
+@@ -1001,12 +1002,16 @@ void PhyloTree::initializeAllPartialLh() {
      }
  #ifdef IQTREE_USE_CUDA
-     const bool bind_resident = iqtreeCudaResidentSelected() && !central_partial_lh;
+     bool bind_resident = iqtreeCudaResidentSelected() && !resident_cpu_only && !central_partial_lh;
 +    const bool nni_resident = iqtreeCudaNniSelected();
 +    const int resident_categories = int(model->getNMixtures() * site_rate->getNRate());
 +    const bool supported_resident_model = site_rate->getNRate() == 4
 +        && ((numStates == 20 && model->getNMixtures() == 60)
 +            || (nni_resident && numStates == 4 && model->getNMixtures() == 1));
      int shard_count = 0;
+     if (iqtreeCudaResidentSelected() && iqgpu_resident_shard_count(&shard_count))
+         outError(iqgpu_error());
      std::vector<std::size_t> packet_bounds;
-     if (bind_resident) {
-         iqtreeCudaResidentRequire(iqgpu_resident_shard_count(&shard_count));
-+        if (nni_resident && !shard_count)
-+            outError("B1 requires an explicit IQTREE_RESIDENT_SHARDS setting");
-         if (shard_count) {
--            if (numStates != 20 || model->getNMixtures() != 60 || site_rate->getNRate() != 4
--                || params->lh_mem_save != LM_MEM_SAVE || !vector_size
-+            if (!supported_resident_model || params->lh_mem_save != LM_MEM_SAVE || !vector_size
-                 || num_threads <= 0 || num_packets < shard_count || num_packets % num_threads) {
-                 outError("Resident pattern shards require C60+G4 and memory-saving likelihood slots");
-             }
-@@ -1003,7 +1010,8 @@
-             const int minimum = std::min<int>(leafNum - 2, int(std::log2(leafNum) + 1.0));
-             int slots = max_lh_slots;
-             iqtreeCudaResidentRequire(iqgpu_resident_plan_slots(mem_size, aln->getNSeq(), shard_count,
--                                                               minimum, &slots));
-+                                                               minimum, numStates, resident_categories,
-+                                                               nni_resident, &slots));
-             max_lh_slots = slots;
-         }
-     }
-@@ -1012,8 +1020,8 @@
+-    const bool plan_shards = bind_resident && shard_count && numStates == 20
+-        && model->getNMixtures() == 60 && site_rate->getNRate() == 4;
++    const bool plan_shards = bind_resident && (shard_count || nni_resident) && supported_resident_model;
+     if (plan_shards) {
+         if (params->lh_mem_save != LM_MEM_SAVE || !vector_size || num_threads <= 0
+             || num_packets <= 0 || num_packets % num_threads != 0 || mem_size > INT_MAX) {
+@@ -1015,10 +1020,12 @@ void PhyloTree::initializeAllPartialLh() {
+             resident_cpu_only = true;
+         } else {
+             likelihoodPacketBounds(num_threads, num_packets, aln->size(), vector_size, packet_bounds);
+-            const int minimum = std::min<int>(leafNum - 2, int(std::log2(leafNum) + 1.0));
++            const int traversal = int(std::log2(leafNum) + 1.0);
++            const int pinned = nni_resident ? (params->nni5 ? 6 : 4) : 0;
++            const int minimum = std::min<int>(leafNum - 2, std::max(traversal, pinned));
+             int slots = static_cast<int>(max_lh_slots);
+             if (recordResidentLikelihood(iqgpu_resident_plan_slots(int(mem_size), aln->getNSeq(),
+-                shard_count, minimum, &slots), "plan shards")) {
++                std::max(1, shard_count), minimum, numStates, resident_categories, nni_resident, &slots), "plan shards")) {
+                 max_lh_slots = slots;
+             } else {
+                 recoverResidentLikelihood();
+@@ -1031,8 +1038,7 @@ void PhyloTree::initializeAllPartialLh() {
      initializeAllPartialLh(index, indexlh);
  #ifdef IQTREE_USE_CUDA
      if (bind_resident) {
--        if (!iqtreeCudaMixtureSelected() || numStates != 20 || model->getNMixtures() != 60
--            || site_rate->getNRate() != 4 || model_factory->fused_mix_rate || model->isSiteSpecificModel()
-+        if ((!iqtreeCudaMixtureSelected() && numStates == 20) || !supported_resident_model
-+            || model_factory->fused_mix_rate || model->isSiteSpecificModel()
-             || model_factory->getASC() != ASC_NONE || isMixlen() || isSuperTree() || isTreeMix()
-             || Params::getInstance().min_iterations != 0 || params->gbo_replicates
-             || params->robust_phy_keep < 1.0 || params->robust_median) {
-@@ -1028,8 +1036,9 @@
-             }
-         }
-         iqtreeCudaResidentRequire(iqgpu_resident_bind(central_partial_lh, max_lh_slots * block_size,
--            central_scale_num, max_lh_slots * mem_size * 240, mem_size, aln->size(), 240,
--            aln->getNSeq(), states.data(), shard_count, num_packets, packet_bounds.data()));
-+            central_scale_num, max_lh_slots * mem_size * resident_categories, mem_size, aln->size(),
-+            resident_categories, aln->getNSeq(), states.data(), shard_count, num_packets, packet_bounds.data(),
-+            numStates, nni_resident ? nni_partial_lh : nullptr, nni_resident ? nni_scale_num : nullptr));
-     }
- #endif
-     if (params->lh_mem_save == LM_MEM_SAVE) {
-@@ -4323,6 +4332,226 @@
+-        const bool supported = iqtreeCudaResidentBackendAllowed() && numStates == 20
+-            && model->getNMixtures() == 60 && site_rate->getNRate() == 4
++        const bool supported = iqtreeCudaResidentBackendAllowed() && supported_resident_model
+             && !model_factory->fused_mix_rate && !model->isSiteSpecificModel()
+             && model_factory->getASC() == ASC_NONE && !isMixlen() && !isSuperTree() && !isTreeMix()
+             && params->lk_safe_scaling && params->min_iterations == 0
+@@ -1049,9 +1055,10 @@ void PhyloTree::initializeAllPartialLh() {
+                 const auto slots = size_t(max_lh_slots);
+                 resident_active = recordResidentLikelihood(iqgpu_resident_bind(central_partial_lh,
+                     iqtreeMixtureWorkspaceProduct({slots, block_size}), central_scale_num,
+-                    iqtreeMixtureWorkspaceProduct({slots, mem_size, 240}), int(mem_size),
+-                    int(aln->size()), 240, int(aln->getNSeq()), states.data(),
+-                    shard_count, num_packets, packet_bounds.data()), "bind");
++                    iqtreeMixtureWorkspaceProduct({slots, mem_size, size_t(resident_categories)}), int(mem_size),
++                    int(aln->size()), resident_categories, int(aln->getNSeq()), states.data(),
++                    shard_count, num_packets, packet_bounds.data(), numStates,
++                    nni_resident ? nni_partial_lh : nullptr, nni_resident ? nni_scale_num : nullptr), "bind");
+                 if (!resident_active)
+                     recoverResidentLikelihood();
+             } catch (const std::exception &error) {
+@@ -4420,6 +4427,244 @@ void PhyloTree::changeNNIBrans(NNIMove &nnimove) {
      }
  }
  
 +#ifdef IQTREE_USE_CUDA
 +namespace {
-+enum class NniProbeMode { inactive, control, reference, resident, fault };
++enum class NniProbeMode { inactive, reference, resident };
 +NniProbeMode nni_probe_mode = NniProbeMode::inactive;
 +
 +using NniBranch = std::tuple<int, int, int, double>;
 +
 +void nniBranchVersions(const PhyloNeighbor &side, const Node *parent,
 +                       std::vector<NniBranch> &branches) {
-+    branches.emplace_back(side.id, parent->id, side.node->id, side.length);
-+    for (const auto *child : side.node->neighbors) {
-+        if (child->node != parent)
-+            nniBranchVersions(*static_cast<const PhyloNeighbor *>(child), side.node, branches);
++    std::vector<std::pair<const PhyloNeighbor *, const Node *>> stack{{&side, parent}};
++    while (!stack.empty()) {
++        auto edge = stack.back();
++        stack.pop_back();
++        const Node *node = edge.first->node;
++        branches.emplace_back(edge.first->id, edge.second->id, node->id, edge.first->length);
++        for (auto it = node->neighbors.rbegin(); it != node->neighbors.rend(); ++it) {
++            if ((*it)->node != edge.second)
++                stack.emplace_back(static_cast<const PhyloNeighbor *>(*it), node);
++        }
 +    }
 +}
 +
@@ -858,21 +898,22 @@
 +NniProbeCache *nni_probe_cache = nullptr;
 +}
 +
++void PhyloTree::validateResidentOptions() {
++    iqtreeCudaNniSelected();
++    iqtreeCudaResidentSelected();
++    int shards = 0;
++    if (iqgpu_resident_shard_count(&shards))
++        outError(iqgpu_error());
++}
++
 +void PhyloTree::runResidentNniProbe() {
-+    const std::string mode(std::getenv("IQTREE_NNI_B1"));
-+    const bool resident = mode == "resident" || mode == "fault";
-+    if ((mode != "control" && mode != "reference" && !resident)
-+        || resident != iqtreeCudaResidentSelected() || params->min_iterations != 0
-+        || params->nni5 || params->gbo_replicates || isSuperTree() || isTreeMix()
-+        || !params->user_file || isMixlen() || !model->useRevKernel() || !safe_numeric) {
++    if (!iqtreeCudaNniSelected())
++        return;
++    if (params->min_iterations != 0 || params->nni5 || params->gbo_replicates
++        || isSuperTree() || isTreeMix() || !params->user_file || isMixlen()
++        || !model->useRevKernel() || !safe_numeric)
 +        outError("B1 requires a fixed bifurcating reversible tree and -n 0 -nni1 -safe");
-+    }
-+    if (mode == "fault") {
-+        int count = 0;
-+        iqtreeCudaResidentRequire(iqgpu_resident_shard_count(&count));
-+        if (count < 2)
-+            outError("B1 fault injection requires at least two resident shards");
-+    }
++    bool resident = residentLikelihoodActive();
 +    NodeVector first, second;
 +    getBranches(first, second);
 +    PhyloNode *left = nullptr, *right = nullptr;
@@ -907,6 +948,7 @@
 +    theta_computed = false;
 +    const double before = computeLikelihoodBranch(edge, left, true);
 +    cache.priming = false;
++    resident = residentLikelihoodActive();
 +    if (resident) {
 +        cache.capture(left, right);
 +        cache.capture(right, left);
@@ -914,46 +956,56 @@
 +    const std::string tree_before = getTreeString();
 +    const double original_score = curScore;
 +    std::fprintf(stderr, "IQTREE_NNI_B1 edge=%d from=%d to=%d base_logl=%.17g base_length=%.17g mode=%s\n",
-+                 edge->id, left->id, right->id, before, edge->length, mode.c_str());
-+    if (mode == "fault") nni_probe_mode = NniProbeMode::fault;
-+    else if (resident) nni_probe_mode = NniProbeMode::resident;
-+    else if (mode == "reference") nni_probe_mode = NniProbeMode::reference;
-+    else nni_probe_mode = NniProbeMode::control;
++                 edge->id, left->id, right->id, before, edge->length, resident ? "resident" : "cpu");
++    nni_probe_mode = resident ? NniProbeMode::resident : NniProbeMode::reference;
 +    NNIMove moves[2]{};
-+    const NNIMove best = getBestNNIForBran(left, right, moves);
++    getBestNNIForBran(left, right, moves);
 +    nni_probe_mode = NniProbeMode::inactive;
 +    nni_probe_cache = nullptr;
 +    theta_computed = false;
 +    if (getTreeString() != tree_before)
 +        outError("B1 did not restore the incumbent topology and branch lengths");
++    if (recoverResidentLikelihood())
++        resident = false;
 +    if (resident) {
 +        cache.verify(*this, padded_states);
 +        for (auto *side : cache.protected_sides)
 +            mem_slots.setNniPinned(side, false);
 +    }
 +    const double restored = computeLikelihoodBranch(edge, left, true);
-+    std::fprintf(stderr, "IQTREE_NNI_B1 restored_logl=%.17g best_logl=%.17g\n",
-+                 restored, best.newloglh);
-+    if (resident && mode != "fault") {
-+        const int accepted = moves[0].newloglh > moves[1].newloglh ? 0 : 1;
++    int accepted = -1;
++    for (int candidate = 0; candidate < 2; ++candidate) {
++        const double score = moves[candidate].newloglh;
++        if (constraintTree.isCompatible(moves[candidate]) && std::isfinite(score)
++            && score > -DBL_MAX && score > restored
++            && (accepted < 0 || score > moves[accepted].newloglh))
++            accepted = candidate;
++    }
++    if (!residentLikelihoodActive() || !resident)
++        accepted = -1;
++    if (accepted >= 0 && !recordResidentLikelihood(iqgpu_resident_nni_commit(accepted), "B1 commit")) {
++        recoverResidentLikelihood();
++        accepted = -1;
++    } else if (accepted < 0 && residentLikelihoodActive()) {
++        recordResidentLikelihood(iqgpu_resident_nni_discard(), "B1 discard");
++        recoverResidentLikelihood();
++    }
++    if (accepted >= 0) {
 +        NNIMove committed = moves[accepted];
 +        doNNI(committed, true);
 +        changeNNIBrans(committed);
 +        theta_computed = false;
-+        const double score = computeLikelihoodBranch(edge, left, true);
-+        if (std::abs(score - committed.newloglh) > 1e-6)
-+            outError("B1 committed topology score disagrees with the validated candidate");
-+        iqtreeCudaResidentRequire(iqgpu_resident_nni_commit(accepted));
-+        setCurScore(score);
-+        std::fprintf(stderr, "IQTREE_NNI_B1 accepted=%d committed_logl=%.17g committed_length=%.17g\n",
-+                     accepted + 1, score, edge->length);
++        curScore = computeLikelihoodBranch(edge, left, true);
 +    } else {
-+        if (resident)
-+            iqtreeCudaResidentRequire(iqgpu_resident_nni_discard());
-+        curScore = original_score;
++        curScore = resident_cpu_only ? computeLikelihoodBranch(edge, left, true) : original_score;
 +    }
++    theta_computed = false;
++    std::fprintf(stderr, "IQTREE_NNI_B1 accepted=%d restored_logl=%.17g final_logl=%.17g\n",
++                 accepted, restored, curScore);
 +}
 +#else
++void PhyloTree::validateResidentOptions() {}
++
 +void PhyloTree::runResidentNniProbe() {
 +    outError("The NNI B1 probe requires a CUDA-enabled build");
 +}
@@ -962,20 +1014,20 @@
  NNIMove PhyloTree::getBestNNIForBran(PhyloNode *node1, PhyloNode *node2, NNIMove* nniMoves) {
  
      ASSERT(!node1->isLeaf() && !node2->isLeaf());
-@@ -4335,6 +4564,12 @@
+@@ -4432,6 +4677,12 @@ NNIMove PhyloTree::getBestNNIForBran(PhyloNode *node1, PhyloNode *node2, NNIMove
          node2 = tmp;
      }
  
 +#ifdef IQTREE_USE_CUDA
 +    const bool probe = nni_probe_mode != NniProbeMode::inactive;
-+    const bool nni_trial = probe && iqtreeCudaNniSelected();
++    const bool nni_trial = probe && residentLikelihoodActive() && nni_probe_mode == NniProbeMode::resident;
 +#else
 +    constexpr bool nni_trial = false;
 +#endif
      int IT_NUM = (params->nni5) ? 6 : 2;
      size_t partial_lh_size = getPartialLhBytes()/sizeof(double);
      size_t scale_num_size = getScaleNumBytes()/sizeof(UBYTE);
-@@ -4388,7 +4623,7 @@
+@@ -4485,7 +4736,7 @@ NNIMove PhyloTree::getBestNNIForBran(PhyloNode *node1, PhyloNode *node2, NNIMove
          saved_nei[id] = (*saved_it[id]);
          *saved_it[id] = saved_nei[id]->newNeighbor();
  
@@ -984,7 +1036,7 @@
              ((PhyloNeighbor*) (*saved_it[id]))->partial_lh = nni_partial_lh + mem_id*partial_lh_size;
              ((PhyloNeighbor*) (*saved_it[id]))->scale_num = nni_scale_num + mem_id*scale_num_size;
              mem_id++;
-@@ -4445,6 +4680,9 @@
+@@ -4542,6 +4793,9 @@ NNIMove PhyloTree::getBestNNIForBran(PhyloNode *node1, PhyloNode *node2, NNIMove
      nniMoves[0].newloglh = nniMoves[1].newloglh = -DBL_MAX;
  
      double backupScore = curScore;
@@ -994,7 +1046,7 @@
  
      for (cnt = 0; cnt < 2; cnt++) if (constraintTree.isCompatible(nniMoves[cnt])) 
      {
-@@ -4453,6 +4691,14 @@
+@@ -4550,6 +4804,14 @@ NNIMove PhyloTree::getBestNNIForBran(PhyloNode *node1, PhyloNode *node2, NNIMove
          NeighborVec::iterator node2_it = nniMoves[cnt].node2Nei_it;
          Neighbor *node1_nei = *node1_it;
          Neighbor *node2_nei = *node2_it;
@@ -1009,7 +1061,7 @@
  
          // reorient partial_lh before swap
          reorientPartialLh(node12_it, node1);
-@@ -4463,6 +4709,17 @@
+@@ -4560,6 +4822,20 @@ NNIMove PhyloTree::getBestNNIForBran(PhyloNode *node1, PhyloNode *node2, NNIMove
  
          node2->updateNeighbor(node2_it, node1_nei);
          node1_nei->node->updateNeighbor(node1, node2);
@@ -1020,14 +1072,17 @@
 +            theta_computed = false;
 +            if (nni_probe_mode == NniProbeMode::reference)
 +                clearAllPartialLH();
-+            if (nni_trial)
-+                iqtreeCudaResidentRequire(iqgpu_resident_nni_begin(cnt + 1));
++            if (nni_trial) {
++                resident_trial_in_progress = true;
++                if (!resident_status.load(std::memory_order_relaxed))
++                    recordResidentLikelihood(iqgpu_resident_nni_begin(cnt + 1), "B1 begin");
++            }
 +        }
 +#endif
  
          if (params->lh_mem_save == LM_MEM_SAVE) {
              // reset subtree size to change traversal order
-@@ -4517,6 +4774,31 @@
+@@ -4614,6 +4890,25 @@ NNIMove PhyloTree::getBestNNIForBran(PhyloNode *node1, PhyloNode *node2, NNIMove
          if (verbose_mode >= VB_DEBUG)
              cout << "NNI " << node1->id << " - " << node2->id << ": " << score << endl;
          nniMoves[cnt].newloglh = score;
@@ -1043,23 +1098,17 @@
 +                         cnt + 1, nni_probe_cache->ordinary_writes, nni_probe_cache->scratch_writes,
 +                         nni_probe_cache->sides.size());
 +            if (nni_trial && (nni_probe_cache->ordinary_writes || nni_probe_cache->scratch_writes != 2))
-+                outError("B1 localized trial must write only the two temporary directed partials");
-+            if (nni_trial) {
-+                const int fail_shard = nni_probe_mode == NniProbeMode::fault && cnt == 0 ? 1 : -1;
-+                const int status = iqgpu_resident_nni_end(cnt, fail_shard);
-+                if (status == 1)
-+                    nniMoves[cnt].newloglh = -DBL_MAX;
-+                else
-+                    iqtreeCudaResidentRequire(status);
-+                std::fprintf(stderr, "IQTREE_NNI_END candidate=%d failed=%d scratch_active=0\n",
-+                             cnt + 1, status == 1);
-+            }
++                recordResidentLikelihood(-1, "B1 partial workspace");
++            if (nni_trial && !recordResidentLikelihood(iqgpu_resident_nni_end(cnt, -1), "B1 end"))
++                nniMoves[cnt].newloglh = -DBL_MAX;
++            if (nni_trial && resident_status.load(std::memory_order_relaxed))
++                nniMoves[cnt].newloglh = -DBL_MAX;
 +        }
 +#endif
          // compute the pattern likelihoods if wanted
          if (nniMoves[cnt].ptnlh)
              computePatternLikelihood(nniMoves[cnt].ptnlh, &score);
-@@ -4534,6 +4816,13 @@
+@@ -4631,6 +4926,16 @@ NNIMove PhyloTree::getBestNNIForBran(PhyloNode *node1, PhyloNode *node2, NNIMove
          node1_nei->node->updateNeighbor(node2, node1);
          node2->updateNeighbor(node2_it, node2_nei);
          node2_nei->node->updateNeighbor(node1, node2);
@@ -1068,12 +1117,15 @@
 +            node12_it->length = probe_length;
 +            node21_it->length = probe_length;
 +            theta_computed = false;
++            resident_trial_in_progress = false;
 +        }
++        if (nni_trial && resident_status.load(std::memory_order_relaxed))
++            break;
 +#endif
          // ONLY FOR CHECKING WITH OLGA's PLEN MODEL
          //node1_nei->length = node2_nei->length = saved_len;
      }
-@@ -6164,6 +6453,10 @@
+@@ -6261,6 +6566,10 @@ void PhyloTree::reorientPartialLh(PhyloNeighbor* dad_branch, Node *dad) {
      Node * node = dad_branch->node;
      FOR_NEIGHBOR_IT(node, dad, it) {
          PhyloNeighbor *backnei = (PhyloNeighbor*)(*it)->node->findNeighbor(node);
@@ -1084,7 +1136,7 @@
          if (backnei->partial_lh) {
              mem_slots.takeover(dad_branch, backnei);
              break;
-@@ -6221,7 +6514,14 @@
+@@ -6318,7 +6627,14 @@ bool PhyloTree::computeTraversalInfo(PhyloNeighbor *dad_branch, PhyloNode *dad,
      // re-orient partial_lh
      reorientPartialLh(dad_branch, dad);
  
@@ -1100,7 +1152,7 @@
          // still no free entry found, memory saving technique
          int slot_id = mem_slots.allocate(dad_branch);
          if (slot_id < 0) {
-@@ -6283,6 +6583,15 @@
+@@ -6380,6 +6696,15 @@ bool PhyloTree::computeTraversalInfo(PhyloNeighbor *dad_branch, PhyloNode *dad,
              buffer += get_safe_upper_limit((aln->STATE_UNKNOWN+1)*block*num_leaves);
          }
      }
@@ -1116,13 +1168,57 @@
      traversal_info.push_back(info);
      return mem_slots.lock(dad_branch);
  }
+diff --git a/tree/phylotree.h b/tree/phylotree.h
+index 203c9a4..98775ab 100644
 --- a/tree/phylotree.h
 +++ b/tree/phylotree.h
-@@ -1630,6 +1630,7 @@
+@@ -1535,6 +1535,7 @@ public:
+     // The host owns the fallback decision after all likelihood packets return.
+     std::atomic<int> resident_status{0};
+     bool resident_active = false;
++    bool resident_trial_in_progress = false;
+     bool resident_cpu_only = false;
+     bool resident_category_stale = false;
+     bool resident_host_partials = false;
+@@ -1641,6 +1642,8 @@ public:
         @param nniMoves (IN/OUT) detailed information of the 2 NNIs, set .ptnlh to compute pattern likelihoods
       */
      virtual NNIMove getBestNNIForBran(PhyloNode *node1, PhyloNode *node2, NNIMove *nniMoves = nullptr);
++    static void validateResidentOptions();
 +    void runResidentNniProbe();
  
      /**
              Do an NNI
+diff --git a/tree/phylotreesse.cpp b/tree/phylotreesse.cpp
+index bf10867..29007ee 100644
+--- a/tree/phylotreesse.cpp
++++ b/tree/phylotreesse.cpp
+@@ -225,6 +225,8 @@ double PhyloTree::computeLikelihoodBranch(PhyloNeighbor *dad_branch, PhyloNode *
+ #ifdef IQTREE_USE_CUDA
+     if (residentLikelihoodActive() && !resident_status.load(std::memory_order_relaxed))
+         recordResidentLikelihood(iqgpu_resident_download_sites(_pattern_lh, aln->getNPattern()), "site readback");
++    if (resident_trial_in_progress && resident_status.load(std::memory_order_relaxed))
++        return -DBL_MAX;
+     if (recoverResidentLikelihood())
+         score = (this->*computeLikelihoodBranchPointer)(dad_branch, dad, save_log_value);
+     resident_category_stale = residentLikelihoodActive();
+@@ -262,6 +264,10 @@ void PhyloTree::computeLikelihoodDerv(PhyloNeighbor *dad_branch, PhyloNode *dad,
+ #endif
+     (this->*computeLikelihoodDervPointer)(dad_branch, dad, df, ddf);
+ #ifdef IQTREE_USE_CUDA
++    if (resident_trial_in_progress && resident_status.load(std::memory_order_relaxed)) {
++        *df = *ddf = 0;
++        return;
++    }
+     if (recoverResidentLikelihood())
+         (this->*computeLikelihoodDervPointer)(dad_branch, dad, df, ddf);
+ #endif
+@@ -279,6 +285,8 @@ double PhyloTree::computeLikelihoodFromBuffer() {
+ #ifdef IQTREE_USE_CUDA
+         if (residentLikelihoodActive() && !resident_status.load(std::memory_order_relaxed))
+             recordResidentLikelihood(iqgpu_resident_download_sites(_pattern_lh, aln->getNPattern()), "site readback");
++        if (resident_trial_in_progress && resident_status.load(std::memory_order_relaxed))
++            return -DBL_MAX;
+         if (recoverResidentLikelihood())
+             return computeLikelihoodBranch(current_it, (PhyloNode*)current_it_back->node, true);
+         resident_category_stale = residentLikelihoodActive();

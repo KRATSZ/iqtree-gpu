@@ -1,6 +1,6 @@
 --- a/native/cuda_likelihood.cu
 +++ b/native/cuda_likelihood.cu
-@@ -754,5 +754,75 @@
+@@ -996,5 +996,81 @@
      }
  }
  
@@ -33,16 +33,22 @@
 +    const double likelihood = theta_dot(coefficients, site, width, terms, fused);
 +    const double df = theta_dot(coefficients + terms, site, width, terms, fused);
 +    const double ddf = theta_dot(coefficients + 2 * terms, site, width, terms, fused);
-+    const double inverse = __ddiv_rn(1.0, __dadd_rn(fabs(likelihood), invariant[pattern]));
++    const double denominator = __dadd_rn(fabs(likelihood), invariant[pattern]);
++    const double inverse = __ddiv_rn(1.0, denominator);
 +    const double gradient = __dmul_rn(df, inverse);
-+    first[pattern] = gradient;
-+    curvature[pattern] = theta_multiply_add(-gradient, gradient, __dmul_rn(ddf, inverse), fused);
++    const double second = theta_multiply_add(-gradient, gradient, __dmul_rn(ddf, inverse), fused);
++    const bool valid = denominator > 0 && isfinite(denominator) && isfinite(gradient) && isfinite(second);
++    first[pattern] = valid ? gradient : CUDART_NAN;
++    curvature[pattern] = valid ? second : CUDART_NAN;
 +}
 +
 +}  // namespace
 +
 +int iqgpu_theta_sites(const double *theta, const double *coefficients, const double *invariant,
 +                      int patterns, int width, int terms, int fused, double *first, double *curvature) {
++    iqgpu::SpectralRootAttempt attempt(patterns, terms, width, 0, 1);
++    if (!attempt.allowed())
++        return -1;
 +    try {
 +        if (!theta || !coefficients || !invariant || !first || !curvature || patterns <= 0
 +            || (width != 1 && width != 2 && width != 4 && width != 8)

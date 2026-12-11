@@ -1,11 +1,11 @@
 --- a/tree/phylokernelnew.h
 +++ b/tree/phylokernelnew.h
-@@ -2375,7 +2375,7 @@
+@@ -2376,7 +2376,7 @@
          && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
          && num_threads == 1 && num_packets == 1 && theta_all && G_matrix
          && gradient_vector && hessian_diagonal && branch_id >= 0 && branch_id < branchNum
--        && iqtreeCudaThetaSelected()) {
-+        && iqtreeCudaThetaSelected(this)) {
+-        && iqtreeCudaWorkloadAllowed(this, true) && iqtreeCudaThetaSelected()) {
++        && iqtreeCudaWorkloadAllowed(this, true) && iqtreeCudaThetaSelected(this)) {
          if (!theta_computed) {
  #ifdef KERNEL_FIX_STATES
              computeLikelihoodBufferSIMD<VectorClass, SAFE_NUMERIC, nstates, FMA, SITE_MODEL>(

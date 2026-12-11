@@ -2,13 +2,61 @@
 """Install the opt-in CUDA backend into a dedicated IQ-TREE 3.1.4 or 2.4.0 checkout."""
 
 import argparse
+import os
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 
 
 UPSTREAM_SOURCES = ("CMakeLists.txt", "tree/CMakeLists.txt", "tree/phylotree.cpp", "tree/phylotreesse.cpp")
-GPU_SOURCES = ("cuda_likelihood.cu", "likelihood_api.h", "iqtree/gpu_bridge.cpp", "iqtree/gpu_bridge.h")
+GPU_SOURCES = ("cuda_likelihood.cu", "likelihood_api.h", "likelihood_scaling.h",
+               "iqtree/gpu_bridge.cpp", "iqtree/gpu_bridge.h")
+
+
+def publish_files(stage, root, files):
+    """Prepare replacements on the destination filesystem and roll back on failure."""
+    with TemporaryDirectory(prefix=".iqgpu-publish-", dir=root) as directory:
+        scratch = Path(directory)
+        replacements, changed, created_dirs = [], [], []
+        for index, relative in enumerate(files):
+            source, target = stage / relative, root / relative
+            if target.is_symlink() or (target.exists() and not target.is_file()):
+                raise ValueError(f"Expected a regular destination file: {target}")
+            if any(parent.is_symlink() for parent in target.parents if parent != root):
+                raise ValueError(f"Destination contains a symbolic-link directory: {target}")
+            if target.is_file() and target.read_bytes() == source.read_bytes():
+                continue
+            backup = None
+            if target.is_file():
+                backup = scratch / f"{index}.original"
+                shutil.copy2(target, backup)
+            replacement = scratch / f"{index}.new"
+            shutil.copy2(source, replacement)
+            if backup is not None:
+                shutil.copymode(backup, replacement)
+            replacements.append((target, backup, replacement))
+
+        try:
+            for target, backup, replacement in replacements:
+                missing = []
+                parent = target.parent
+                while not parent.exists():
+                    missing.append(parent)
+                    parent = parent.parent
+                for parent in reversed(missing):
+                    parent.mkdir()
+                    created_dirs.append(parent)
+                changed.append((target, backup))
+                os.replace(replacement, target)
+        except BaseException:
+            for target, backup in reversed(changed):
+                if backup is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    os.replace(backup, target)
+            for parent in reversed(created_dirs):
+                parent.rmdir()
+            raise
 
 
 def insert(path, replacements, marker):
@@ -93,7 +141,12 @@ endif()"""),
             gradient_vector[dad_branch->id] = *df;
             hessian_diagonal[dad_branch->id] = *ddf;
         }"""
-    insert(root / "tree/phylotreesse.cpp", [
+    simd = root / "tree/phylotreesse.cpp"
+    old_guard = b"if (iqtreeCudaSelected() && !theta_computed)"
+    source = simd.read_bytes()
+    if b"tryIqtreeCudaBranch" in source and old_guard in source:
+        simd.write_bytes(source.replace(old_guard, b"if (!theta_computed)"))
+    insert(simd, [
         (include_anchor, include),
         (derv, derv + """
 #ifdef IQTREE_USE_CUDA
@@ -111,7 +164,7 @@ endif()"""),
 #endif"""),
         (from_buffer, from_buffer + """
 #ifdef IQTREE_USE_CUDA
-    if (iqtreeCudaSelected() && !theta_computed) {
+    if (!theta_computed) {
         return (this->*computeLikelihoodBranchPointer)(current_it, (PhyloNode*)current_it_back->node, true);
     }
 #endif"""),
@@ -121,7 +174,7 @@ endif()"""),
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    root = parser.parse_args().source
+    root = parser.parse_args().source.resolve()
     if "IQTREE_CUDA_THETA" in (root / "CMakeLists.txt").read_text():
         parser.error("Select an official or standard CUDA source tree for this installation.")
     with TemporaryDirectory(prefix="iqtree-offload-") as directory:
@@ -130,12 +183,7 @@ def main():
         for relative in (*UPSTREAM_SOURCES, "tree/phylotree.h"):
             shutil.copyfile(root / relative, stage / relative)
         install(stage)
-        (root / "tree/gpu").mkdir(exist_ok=True)
-        for relative in (*UPSTREAM_SOURCES, *(f"tree/gpu/{Path(name).name}" for name in GPU_SOURCES)):
-            source = stage / relative
-            target = root / relative
-            if not target.is_file() or target.read_bytes() != source.read_bytes():
-                shutil.copyfile(source, target)
+        publish_files(stage, root, (*UPSTREAM_SOURCES, *(f"tree/gpu/{Path(name).name}" for name in GPU_SOURCES)))
 
 
 if __name__ == "__main__":

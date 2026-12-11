@@ -3,6 +3,38 @@
 #include <stdexcept>
 #include <system_error>
 
+std::size_t iqtreeMixtureWorkspaceProduct(std::initializer_list<std::size_t> dimensions) {
+    std::size_t size = 1;
+    for (auto dimension : dimensions) {
+        if (dimension && size > std::numeric_limits<std::size_t>::max() / dimension)
+            throw std::length_error("Mixture workspace size overflow");
+        size *= dimension;
+    }
+    return size;
+}
+
+std::size_t iqtreeMixtureWorkspaceSum(std::initializer_list<std::size_t> dimensions) {
+    std::size_t size = 0;
+    for (auto dimension : dimensions) {
+        if (dimension > std::numeric_limits<std::size_t>::max() - size)
+            throw std::length_error("Mixture workspace size overflow");
+        size += dimension;
+    }
+    return size;
+}
+
+namespace {
+const char *mixture_workspace_name(IqGpuMixtureWorkspace workspace) {
+    switch (workspace) {
+    case IqGpuMixtureWorkspace::theta: return "theta";
+    case IqGpuMixtureWorkspace::nni: return "nni";
+    case IqGpuMixtureWorkspace::partials: return "partials";
+    }
+    throw std::logic_error("Unknown mixture likelihood workspace");
+}
+
+}  // namespace
+
 #ifdef __linux__
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -17,15 +49,6 @@ struct MixtureMappings {
 MixtureMappings &mixture_mappings() {
     static MixtureMappings mappings;
     return mappings;
-}
-
-const char *mixture_workspace_name(IqGpuMixtureWorkspace workspace) {
-    switch (workspace) {
-    case IqGpuMixtureWorkspace::theta: return "theta";
-    case IqGpuMixtureWorkspace::nni: return "nni";
-    case IqGpuMixtureWorkspace::partials: return "partials";
-    }
-    throw std::logic_error("Unknown mixture likelihood workspace");
 }
 
 double *map_mixture_workspace(const char *directory, std::size_t bytes, const char *workspace_name) {
@@ -70,24 +93,27 @@ double *map_mixture_workspace(const char *directory, std::size_t bytes, const ch
 #endif
 
 double *iqtreeMixtureWorkspaceAllocate(std::size_t count, bool mixture, IqGpuMixtureWorkspace workspace) {
+    const auto bytes = iqtreeMixtureWorkspaceProduct({count, sizeof(double)});
     const char *directory = std::getenv("IQTREE_LH_SPILL_DIR");
     if (!mixture || !directory || !*directory || !count)
         return aligned_alloc<double>(count);
-    if (count > std::numeric_limits<std::size_t>::max() / sizeof(double))
-        throw std::length_error("Mixture workspace size overflow");
-#ifdef __linux__
-    const auto bytes = count * sizeof(double);
-    const auto *workspace_name = mixture_workspace_name(workspace);
-    const auto *nni_only = std::getenv("IQTREE_LH_SPILL_NNI_ONLY");
-    if (nni_only && std::strcmp(nni_only, "1") == 0 && workspace != IqGpuMixtureWorkspace::nni) {
+    const auto *name = mixture_workspace_name(workspace);
+    if (cuda_option_enabled("IQTREE_LH_SPILL_NNI_ONLY") && workspace != IqGpuMixtureWorkspace::nni) {
         auto *result = aligned_alloc<double>(count);
-        std::fprintf(stderr, "IQTREE_MIXTURE_WORKSPACE bytes=%zu storage=ram workspace=%s\n", bytes, workspace_name);
+        std::fprintf(stderr, "IQTREE_MIXTURE_WORKSPACE bytes=%zu storage=ram workspace=%s\n", bytes, name);
         return result;
     }
-    return map_mixture_workspace(directory, bytes, workspace_name);
+    try {
+#ifdef __linux__
+        return map_mixture_workspace(directory, bytes, name);
 #else
-    throw std::runtime_error("IQTREE_LH_SPILL_DIR requires Linux");
+        throw std::runtime_error("IQTREE_LH_SPILL_DIR requires Linux");
 #endif
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "IQTREE_MIXTURE_WORKSPACE bytes=%zu storage=ram workspace=%s spill_error=%s\n",
+                     bytes, name, error.what());
+        return aligned_alloc<double>(count);
+    }
 }
 
 void iqtreeMixtureWorkspaceFree(double *&pointer) {

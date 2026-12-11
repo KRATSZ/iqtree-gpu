@@ -12,7 +12,7 @@
 
 namespace iqgpu {
 
-using Workload = std::array<std::size_t, 3>; // taxa, sites, partitions
+using Workload = std::array<std::size_t, 3>; // taxa, distinct patterns, partitions
 
 struct CrossoverRule {
     double intercept = 0;
@@ -36,6 +36,7 @@ struct CrossoverProfile {
     std::string cpu;
     std::string gpu;
     int threads = 0;
+    bool distinct_patterns = false;
     std::unordered_map<std::string, CrossoverRule> rules;
 };
 
@@ -43,8 +44,10 @@ inline bool read_crossover_profile(std::istream &in, CrossoverProfile &result) {
     using std::getline;
     CrossoverProfile profile;
     std::string line;
-    if (!getline(in, line) || line != "IQTREE_CUDA_AUTO_V1"
-        || !getline(in, profile.cpu) || profile.cpu.empty()
+    if (!getline(in, line) || (line != "IQTREE_CUDA_AUTO_V1" && line != "IQTREE_CUDA_AUTO_V2"))
+        return false;
+    profile.distinct_patterns = line == "IQTREE_CUDA_AUTO_V2";
+    if (!getline(in, profile.cpu) || profile.cpu.empty()
         || !getline(in, profile.gpu) || profile.gpu.empty()
         || !getline(in, line))
         return false;

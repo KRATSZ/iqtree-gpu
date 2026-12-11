@@ -1,6 +1,6 @@
 --- a/native/iqtree/gpu_bridge.cpp
 +++ b/native/iqtree/gpu_bridge.cpp
-@@ -311,7 +311,7 @@
+@@ -477,7 +477,7 @@
  bool iqtreeCudaThetaRootSelected() {
      static const bool enabled = [] {
          const char *value = std::getenv("IQTREE_CUDA_THETA_ROOT_SCORE");
@@ -9,7 +9,7 @@
      }();
      return enabled && !Params::getInstance().partition_file && iqtreeCudaSelected();
  }
-@@ -327,13 +327,17 @@
+@@ -493,13 +493,17 @@
  bool iqtreeCudaThetaScoreSelected() {
      static const bool enabled = [] {
          const char *value = std::getenv("IQTREE_CUDA_THETA_SCORE");
@@ -32,10 +32,10 @@
          return true;
      }
      static const bool enabled = [] {
-@@ -365,7 +369,8 @@
- }
- 
+@@ -533,7 +537,8 @@
  bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result) {
+     if (!iqtreeCudaWorkloadAllowed(&tree))
+         return false;
 -    if (iqtreeCudaThetaSelected()) {
 +    if (iqtreeCudaThetaSelected() && (Params::getInstance().partition_file
 +        || (tree.aln && tree.aln->num_states == 4))) {

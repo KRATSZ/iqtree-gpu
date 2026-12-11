@@ -1,6 +1,6 @@
 --- a/native/cuda_likelihood.cu
 +++ b/native/cuda_likelihood.cu
-@@ -772,8 +772,8 @@
+@@ -1014,8 +1014,8 @@
      return __dadd_rn(even, odd);
  }
  
@@ -11,12 +11,16 @@
      const int pattern = blockIdx.x * blockDim.x + threadIdx.x;
      if (pattern >= patterns) {
          return;
-@@ -786,12 +786,12 @@
-     const double inverse = __ddiv_rn(1.0, __dadd_rn(fabs(likelihood), invariant[pattern]));
+@@ -1028,15 +1028,15 @@
+     const double denominator = __dadd_rn(fabs(likelihood), invariant[pattern]);
+     const double inverse = __ddiv_rn(1.0, denominator);
      const double gradient = __dmul_rn(df, inverse);
-     first[pattern] = gradient;
--    curvature[pattern] = theta_multiply_add(-gradient, gradient, __dmul_rn(ddf, inverse), fused);
-+    second_fraction[pattern] = __dmul_rn(ddf, inverse);
+-    const double second = theta_multiply_add(-gradient, gradient, __dmul_rn(ddf, inverse), fused);
++    const double second = __dmul_rn(ddf, inverse);
+     const bool valid = denominator > 0 && isfinite(denominator) && isfinite(gradient) && isfinite(second);
+     first[pattern] = valid ? gradient : CUDART_NAN;
+-    curvature[pattern] = valid ? second : CUDART_NAN;
++    second_fraction[pattern] = valid ? second : CUDART_NAN;
  }
  
  struct ThetaWorkspace {
@@ -26,7 +30,7 @@
      std::size_t theta_capacity = 0;
      std::size_t coefficient_capacity = 0;
      std::size_t pattern_capacity = 0;
-@@ -809,7 +809,7 @@
+@@ -1054,7 +1054,7 @@
          if (patterns > pattern_capacity) {
              invariant.allocate(patterns);
              first.allocate(patterns);
@@ -35,7 +39,7 @@
              pattern_capacity = patterns;
          }
      }
-@@ -819,10 +819,10 @@
+@@ -1064,13 +1064,13 @@
  
  }  // namespace
  
@@ -43,13 +47,16 @@
 -                      int patterns, int width, int terms, int fused, double *first, double *curvature) {
 +int iqgpu_theta_fractions(const double *theta, const double *coefficients, const double *invariant,
 +                      int patterns, int width, int terms, int fused, double *first, double *second_fraction) {
+     iqgpu::SpectralRootAttempt attempt(patterns, terms, width, 0, 1);
+     if (!attempt.allowed())
+         return -1;
      try {
 -        if (!theta || !coefficients || !invariant || !first || !curvature || patterns <= 0
 +        if (!theta || !coefficients || !invariant || !first || !second_fraction || patterns <= 0
              || (width != 1 && width != 2 && width != 4 && width != 8)
              || patterns % width != 0 || terms < 4 || terms > 128 || terms % 4 != 0) {
              throw std::invalid_argument("Invalid DNA spectral derivative dimensions");
-@@ -838,14 +838,14 @@
+@@ -1086,14 +1086,14 @@
          work.invariant.upload_slice(0, patterns, invariant, stream);
          const int threads = 128;
          const int blocks = (patterns - 1) / threads + 1;

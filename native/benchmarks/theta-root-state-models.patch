@@ -1,20 +1,20 @@
 --- a/native/cuda_likelihood.cu
 +++ b/native/cuda_likelihood.cu
-@@ -849,10 +849,10 @@
+@@ -1094,10 +1094,10 @@
      std::size_t coefficient_capacity = 0;
      std::size_t state_capacity = 0;
  
 -    void reserve(std::size_t patterns, int categories, int state_count) {
 +    void reserve(std::size_t patterns, int categories, int model_states, int state_count) {
-         const auto results = patterns * categories;
--        const auto partials = results * 4;
+         const auto results = checked_elements({patterns, std::size_t(categories)});
+-        const auto partials = checked_elements({results, std::size_t(4)});
 -        const auto coefficients_size = std::size_t(categories) * 4 * (state_count ? state_count : 1);
-+        const auto partials = results * model_states;
++        const auto partials = checked_elements({results, std::size_t(model_states)});
 +        const auto coefficients_size = std::size_t(categories) * model_states * (state_count ? state_count : 1);
          if (partials > partial_capacity) {
              first.allocate(partials);
-             second.allocate(partials);
-@@ -877,17 +877,17 @@
+             partial_capacity = partials;
+@@ -1125,17 +1125,17 @@
  
  template<bool leaf>
  __global__ void theta_root_categories_kernel(const double *first, const double *second,
@@ -36,7 +36,7 @@
      for (int category = 0; category < categories; ++category) {
          double products[4];
          #pragma unroll
-@@ -895,16 +895,40 @@
+@@ -1143,16 +1143,40 @@
              const double product = __dmul_rn(values[i], a[i * width]);
              products[i] = leaf ? product : __dmul_rn(product, b[i * width]);
          }
@@ -86,13 +86,17 @@
          }
      }
  }
-@@ -986,20 +1010,21 @@
+@@ -1241,23 +1265,24 @@
+     }
  }
+ 
+-int iqgpu_theta_root_abi_version() { return 2; }
++int iqgpu_theta_root_abi_version() { return 3; }
  
  int iqgpu_theta_root_categories(const double *first, const double *second, const double *coefficients,
 -    const int *states, int state_count, int patterns, int width, int categories, int fuse_leaf, double *output) {
-+    const int *states, int state_count, int patterns, int width, int categories, int model_states, int fused, double *output) {
 -    iqgpu::SpectralRootAttempt attempt(patterns, categories, 4, state_count);
++    const int *states, int state_count, int patterns, int width, int categories, int model_states, int fused, double *output) {
 +    iqgpu::SpectralRootAttempt attempt(patterns, categories, model_states, state_count);
      if (!attempt.allowed()) return -1;
      try {
@@ -112,7 +116,7 @@
                  }
              }
          }
-@@ -1005,22 +1030,22 @@
+@@ -1265,22 +1290,22 @@
              theta_root_workspace.reset(new ThetaRootWorkspace);
          }
          auto &work = *theta_root_workspace;
@@ -143,12 +147,14 @@
          check(cudaMemcpyAsync(output, work.category_likelihoods.get(), results * sizeof(double),
 --- a/native/likelihood_api.h
 +++ b/native/likelihood_api.h
-@@ -35,9 +35,9 @@
+@@ -38,11 +38,11 @@
  // Spectral dot product in IQ-TREE 3 SIMD order, before invariant sites, scaling, and log.
  int iqgpu_theta_likelihood(const double *theta, const double *coefficients, int patterns, int width,
                             int terms, int fused, double *output);
 -// DNA state dot products for each rate category, in IQ-TREE 3 SIMD order.
 +// State dot products for each rate category, in IQ-TREE 3 SIMD order.
+ // 1 = DNA, 2 = DNA with rounding, 3 = multi-state with rounding.
+ int iqgpu_theta_root_abi_version();
  int iqgpu_theta_root_categories(const double *first, const double *second, const double *coefficients,
 -    const int *states, int state_count, int patterns, int width, int categories, int fuse_leaf, double *output);
 +    const int *states, int state_count, int patterns, int width, int categories, int model_states, int fused, double *output);
