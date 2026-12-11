@@ -1,6 +1,7 @@
 --- a/native/iqtree/gpu_bridge.cpp
 +++ b/native/iqtree/gpu_bridge.cpp
-@@ -355,4 +355,11 @@
+@@ -634,6 +634,13 @@
+         return !value || std::strcmp(value, "1") == 0;
      }();
      const auto &params = Params::getInstance();
 +    static const bool try_equal = [] {
@@ -12,3 +13,4 @@
 +        return iqtreeCudaSelected();
      return enabled && params.partition_file && params.partition_type == BRLEN_SCALE && iqtreeCudaSelected();
  }
+ 

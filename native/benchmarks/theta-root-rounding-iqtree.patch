@@ -1,6 +1,6 @@
 --- a/tree/phylokernelnew.h
 +++ b/tree/phylokernelnew.h
-@@ -2933,7 +2933,8 @@
+@@ -2932,7 +2932,8 @@
                  }
                  gpu_root_ready = iqgpu_theta_root_categories(dad_branch->partial_lh + ptn_lower * block,
                      nullptr, partial_lh_node, states.data(), int(unknown) + 1, int(states.size()),
@@ -10,7 +10,7 @@
                  if (gpu_root_ready) {
                      iqtreeCudaRecordThetaRoot(true);
                  }
-@@ -3131,7 +3132,7 @@
+@@ -3130,7 +3131,7 @@
              if (gpu_root && ptn_upper > ptn_lower) {
                  gpu_root_ready = iqgpu_theta_root_categories(node_branch->partial_lh + ptn_lower * block,
                      dad_branch->partial_lh + ptn_lower * block, val, nullptr, 0, int(ptn_upper - ptn_lower),

@@ -7,7 +7,7 @@
  #endif
  
  /*
-@@ -3420,6 +3421,24 @@
+@@ -3420,6 +3421,25 @@
          }
      }
  
@@ -18,13 +18,14 @@
 +    if (!SITE_MODEL && nstates == 4 && ncat_mix == ncat && ncat <= 32
 +        && model->getNMixtures() == 1 && !model->isSiteSpecificModel()
 +        && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
-+        && iqtreeCudaThetaScoreSelected()) {
-+        gpu_dot_products.resize(nptn);
-+        gpu_available = iqgpu_theta_likelihood(theta_all, val0, int(nptn), int(VectorClass::size()),
-+            int(block), sse >= LK_AVX_FMA, gpu_dot_products.data()) == 0;
-+        verify_gpu = iqtreeCudaVerifyThetaScore();
-+        if (gpu_available) {
-+            iqtreeCudaRecordThetaScore();
++        && iqtreeCudaWorkloadAllowed(this, true) && iqtreeCudaThetaScoreSelected()) {
++        if (nptn % VectorClass::size() == 0 && iqtreeCudaResize(gpu_dot_products, nptn)) {
++            gpu_available = iqgpu_theta_likelihood(theta_all, val0, int(nptn), int(VectorClass::size()),
++                int(block), sse >= LK_AVX_FMA, gpu_dot_products.data()) == 0;
++            verify_gpu = iqtreeCudaVerifyThetaScore();
++            if (gpu_available) {
++                iqtreeCudaRecordThetaScore();
++            }
 +        }
 +    }
 +#endif
@@ -32,7 +33,7 @@
      double all_tree_lh(0.0), all_prob_const(0.0);
      int nsize = nptn / VectorClass::size() + 1;
      double* all_lh = new double[nsize];
-@@ -3449,7 +3468,24 @@
+@@ -3449,7 +3469,24 @@
                  theta += nstates;
              }
          } else {

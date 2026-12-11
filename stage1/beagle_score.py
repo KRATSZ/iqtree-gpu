@@ -10,7 +10,6 @@ import re
 import sys
 import time
 
-from Bio import AlignIO, Phylo
 import numpy as np
 from scipy.special import gammainc, gammaincinv
 
@@ -136,10 +135,18 @@ def model(args):
     sqrt_freq = np.sqrt(frequencies)
     symmetric = sqrt_freq[:, None] * generator / sqrt_freq[None, :]
     eigenvalues, eigenvectors = np.linalg.eigh(symmetric)
+    tolerance = 64 * np.finfo(eigenvalues.dtype).eps * max(1.0, np.linalg.norm(symmetric, ord=np.inf))
+    stationary = np.argmin(np.abs(eigenvalues))
+    if abs(eigenvalues[stationary]) > tolerance or np.any(eigenvalues > tolerance):
+        raise ValueError("Invalid reversible rate matrix eigenspectrum")
+    eigenvalues[stationary] = 0.0
+    np.minimum(eigenvalues, 0.0, out=eigenvalues)
     return alphabet, frequencies, sqrt_freq, eigenvalues, eigenvectors
 
 
 def alignment_patterns(path, file_format, alphabet):
+    from Bio import AlignIO
+
     alignment = AlignIO.read(path, file_format)
     names = [record.id for record in alignment]
     if len(names) != len(set(names)) or len(names) < 3:
@@ -168,6 +175,12 @@ def tip_lookup(alphabet):
     for unknown in ("-?NX." if alphabet == DNA else "-?XUO*."):
         table[ord(unknown)] = 1.0
     return table
+
+
+def read_tree(path):
+    from Bio import Phylo
+
+    return Phylo.read(path, "newick")
 
 
 def operations_for(tree, names):
@@ -208,10 +221,19 @@ def transition_matrices(lengths, rates, sqrt_freq, eigenvalues, eigenvectors):
         if length == 0.0:
             matrices.append(np.repeat(np.eye(len(sqrt_freq))[None, :, :], len(rates), axis=0))
             continue
-        exponent = np.exp(length * rates[:, None] * eigenvalues[None, :])
-        matrices.append(np.ascontiguousarray(np.maximum(
-            ((eigenvectors[None, :, :] * exponent[:, None, :]) @ eigenvectors.T)
-            * sqrt_freq[None, None, :] / sqrt_freq[None, :, None], 0.0)))
+        if not math.isfinite(length) or length < 0:
+            raise ValueError("Branch length must be finite and nonnegative")
+        # Multiply by the eigenvalues first so stationary modes stay at exp(0).
+        exponent = np.exp(length * (rates[:, None] * eigenvalues[None, :]))
+        matrix = ((eigenvectors[None, :, :] * exponent[:, None, :]) @ eigenvectors.T)
+        matrix *= sqrt_freq[None, None, :] / sqrt_freq[None, :, None]
+        tolerance = 1e-12
+        if not np.isfinite(matrix).all() or np.any(matrix < -tolerance):
+            raise ValueError("Transition matrix contains nonfinite or negative entries")
+        np.maximum(matrix, 0.0, out=matrix)
+        if not np.allclose(matrix.sum(axis=-1), 1.0, rtol=0, atol=tolerance):
+            raise ValueError("Transition matrix rows must sum to one")
+        matrices.append(np.ascontiguousarray(matrix))
     return matrices
 
 
@@ -347,7 +369,7 @@ def main():
     if np.any(np.isnan(lookup[symbols])):
         unknown = [chr(item) for item in symbols if np.isnan(lookup[item]).any()]
         raise ValueError(f"Unsupported alignment symbols: {unknown}")
-    operations, lengths, root = operations_for(Phylo.read(args.tree, "newick"), names)
+    operations, lengths, root = operations_for(read_tree(args.tree), names)
     rates = gamma_rates(args.alpha, args.categories)
     matrices = transition_matrices(lengths, rates, sqrt_freq, eigenvalues, eigenvectors)
     preparation_seconds = time.perf_counter() - begin
@@ -358,13 +380,14 @@ def main():
             eigenvalues, np.ascontiguousarray(eigenvectors / sqrt_freq[:, None]),
             np.ascontiguousarray(eigenvectors.T * sqrt_freq[None, :]), rates, np.asarray(lengths),
         )
-    scores, setup_times, runtimes, windows = [], [], [], []
+    scores, setup_times, runtimes, windows, resources = [], [], [], [], []
     for begin_pattern in range(0, len(weights), args.chunk_patterns):
         chunk = slice(begin_pattern, begin_pattern + args.chunk_patterns)
         score, setup, timings, info = evaluate_batch(
             library, args, data[:, chunk], weights[chunk], lookup, frequencies, args.categories,
             matrices, operations, root, rate_model)
         windows.append(info.pop("timed_window_unix"))
+        resources.append(info)
         scores.append(score)
         setup_times.append(setup)
         runtimes.append(timings)
@@ -377,7 +400,7 @@ def main():
         "chunk_patterns": args.chunk_patterns, "recomputed_matrices": args.recompute_matrices,
         "timed_windows_unix": windows,
         "alpha": args.alpha, "category_rates": rates.tolist(),
-        "log_likelihood": math.fsum(scores), "resource": info,
+        "log_likelihood": math.fsum(scores), "resource": resources[0], "batch_resources": resources,
         "preparation_seconds": preparation_seconds, "setup_seconds": math.fsum(setup_times),
         "repeated_score_seconds": elapsed.tolist(), "median_score_seconds": float(np.median(elapsed)),
     }, indent=2, allow_nan=False))

@@ -1,6 +1,6 @@
 --- a/tree/phylotree.cpp
 +++ b/tree/phylotree.cpp
-@@ -239,8 +239,16 @@
+@@ -234,8 +234,16 @@
  PhyloTree::~PhyloTree() {
      doneComputingDistances();
      aligned_free(nni_scale_num);
@@ -17,7 +17,7 @@
      aligned_free(central_scale_num);
      aligned_free(central_partial_pars);
      aligned_free(cost_matrix);
-@@ -258,7 +266,11 @@
+@@ -253,7 +261,11 @@
      aligned_free(_pattern_lh);
      aligned_free(_pattern_scaling);
      aligned_free(_site_lh);
@@ -29,7 +29,20 @@
      aligned_free(buffer_scale_all);
      aligned_free(buffer_partial_lh);
      aligned_free(ptn_freq);
-@@ -952,7 +964,11 @@
+@@ -935,7 +947,12 @@
+         size_t g_matrix_size = branchNum * mem_size;
+         G_matrix = aligned_alloc<double>(g_matrix_size);
+     }
++#ifdef IQTREE_USE_CUDA
++    const auto block_size = iqtreeMixtureWorkspaceProduct({mem_size, std::size_t(numStates),
++        std::size_t(site_rate->getNRate()), std::size_t(model_factory->fused_mix_rate ? 1 : model->getNMixtures())});
++#else
+     size_t block_size = mem_size * numStates * site_rate->getNRate() * ((model_factory->fused_mix_rate)? 1 : model->getNMixtures());
++#endif
+     // make sure _pattern_lh size is divisible by 4 (e.g., 9->12, 14->16)
+     if (!_pattern_lh)
+         _pattern_lh = aligned_alloc<double>(mem_size);
+@@ -947,7 +964,11 @@
      if (!_pattern_scaling)
          _pattern_scaling = aligned_alloc<double>(mem_size);
      if (!theta_all)
@@ -41,7 +54,7 @@
      if (!buffer_scale_all)
          buffer_scale_all = aligned_alloc<double>(mem_size);
      if (!buffer_partial_lh) {
-@@ -984,15 +1000,27 @@
+@@ -979,15 +1000,27 @@
  void PhyloTree::deleteAllPartialLh() {
      //Note: aligned_free now sets the pointer to nullptr
      //      (so there's no need to do that explicitly any more)
@@ -69,19 +82,47 @@
      aligned_free(buffer_scale_all);
      aligned_free(buffer_partial_lh);
      aligned_free(_pattern_lh_cat);
-@@ -1129,7 +1157,11 @@
+@@ -1114,9 +1147,15 @@
+     uint64_t pars_block_size = getBitsBlockSize();
+     // +num_states for ascertainment bias correction
+     size_t nptn = get_safe_upper_limit(aln->size())+ max(get_safe_upper_limit(aln->num_states), get_safe_upper_limit(model_factory->unobserved_ptns.size()));
++#ifdef IQTREE_USE_CUDA
++    const auto scale_block_size = iqtreeMixtureWorkspaceProduct({nptn, std::size_t(site_rate->getNRate()),
++        std::size_t(model_factory->fused_mix_rate ? 1 : model->getNMixtures())});
++    const auto block_size = iqtreeMixtureWorkspaceProduct({scale_block_size, std::size_t(model->num_states)});
++#else
+     uint64_t block_size;
+     uint64_t scale_block_size = nptn * site_rate->getNRate() * ((model_factory->fused_mix_rate)? 1 : model->getNMixtures());
+     block_size = scale_block_size * model->num_states;
++#endif
+ 
+     if (!node) {
+         node = (PhyloNode*) root;
+@@ -1124,7 +1163,11 @@
          size_t IT_NUM = 2;
          if (!nni_partial_lh) {
              // allocate memory only once!
 +#ifdef IQTREE_USE_CUDA
-+            nni_partial_lh = iqtreeMixtureWorkspaceAllocate(IT_NUM*block_size, model->getNMixtures() > 1 && !model->isSiteSpecificModel(), IqGpuMixtureWorkspace::nni);
++            nni_partial_lh = iqtreeMixtureWorkspaceAllocate(iqtreeMixtureWorkspaceProduct({IT_NUM, block_size}), model->getNMixtures() > 1 && !model->isSiteSpecificModel(), IqGpuMixtureWorkspace::nni);
 +#else
              nni_partial_lh = aligned_alloc<double>(IT_NUM*block_size);
 +#endif
              nni_scale_num = aligned_alloc<UBYTE>(IT_NUM*scale_block_size);
          }
  
-@@ -1143,7 +1175,11 @@
+@@ -1133,12 +1176,23 @@
+             if (model->isSiteSpecificModel())
+                 tip_partial_lh_size = get_safe_upper_limit(aln->size()) * model->num_states * leafNum;
+ 
++#ifdef IQTREE_USE_CUDA
++            const auto mem_size = iqtreeMixtureWorkspaceSum({
++                iqtreeMixtureWorkspaceProduct({std::size_t(max_lh_slots), block_size}),
++                4, std::size_t(tip_partial_lh_size)});
++            iqtreeMixtureWorkspaceProduct({mem_size, sizeof(double)});
++#else
+             uint64_t mem_size = ((uint64_t)max_lh_slots * block_size) + 4 + tip_partial_lh_size;
++#endif
+ 
              if (verbose_mode >= VB_MAX)
                  cout << "Allocating " << mem_size * sizeof(double) << " bytes for partial likelihood vectors" << endl;
              try {

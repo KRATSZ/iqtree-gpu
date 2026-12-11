@@ -1,0 +1,49 @@
+diff --git a/tree/phylotree.cpp b/tree/phylotree.cpp
+index daa88e2..81591b1 100644
+--- a/tree/phylotree.cpp
++++ b/tree/phylotree.cpp
+@@ -30,6 +30,12 @@
+ #include "alignment/alignmentsummary.h"
+ #include <algorithm>
+ #include <limits>
++#ifdef IQTREE_BENCH_LIKELIHOOD
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#endif
+ #include "utils/timeutil.h"
+ #include "utils/pllnni.h"
+ #include "phylosupertree.h"
+@@ -1352,6 +1358,31 @@ double PhyloTree::computeLikelihood(double *pattern_lh, bool save_log_value) {
+ //        current_it_back = (PhyloNeighbor*) nei->node->findNeighbor(root);
+ //        assert(current_it_back);
+     }
++#ifdef IQTREE_BENCH_LIKELIHOOD
++    // Benchmark-only build. Fixed model/tree required by the caller.
++    static std::atomic<bool> benchmarked{false};
++    const char *setting = std::getenv("IQTREE_LH_BENCH_REPEATS");
++    if (setting && !benchmarked.load(std::memory_order_relaxed) && params && params->fixed_branch_length && save_log_value) {
++        char *end = nullptr;
++        const long repeats = std::strtol(setting, &end, 10);
++        if (end != setting && *end == '\0' && repeats >= 1 && repeats <= 200
++            && !benchmarked.exchange(true, std::memory_order_acq_rel)) {
++            auto *inner_root = (PhyloNode *)root->neighbors[0]->node;
++            auto *dad = (PhyloNode *)current_it_back->node;
++            // Warm the tip and model caches, then invalidate only node partials.
++            computeLikelihoodBranch(current_it, dad, true);
++            for (long i = 0; i < repeats; ++i) {
++                inner_root->clearAllPartialLh(false, (PhyloNode *)root);
++                const auto begin = std::chrono::steady_clock::now();
++                const double value = computeLikelihoodBranch(current_it, dad, true);
++                const double elapsed = std::chrono::duration<double>(
++                    std::chrono::steady_clock::now() - begin).count();
++                std::fprintf(stderr, "IQTREE_LH_BENCH,%ld,%zu,%.17g,%.9g\n",
++                             i, aln->getNPattern(), value, elapsed);
++            }
++        }
++    }
++#endif
+     double score;
+ //    string root_name = ROOT_NAME;
+ //    Node *vroot = findLeafName(root_name);

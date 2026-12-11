@@ -1,6 +1,6 @@
 --- a/native/cuda_likelihood.cu
 +++ b/native/cuda_likelihood.cu
-@@ -931,6 +931,14 @@
+@@ -1176,6 +1176,14 @@
      }
  };
  
@@ -15,7 +15,7 @@
  thread_local std::unique_ptr<ThetaWorkspace> spectral_workspace;
  
  struct ThetaRootWorkspace {
-@@ -1042,17 +1050,14 @@
+@@ -1293,17 +1301,14 @@
          auto &work = *spectral_workspace;
          work.reserve(patterns, terms);
          const auto stream = work.stream.value;
@@ -28,14 +28,14 @@
          const auto theta_size = std::size_t(patterns) * terms;
          const bool uploaded_theta = operands.theta.upload(theta, theta_size, stream, keep_operands);
          const bool uploaded_invariant = operands.invariant.upload(invariant, patterns, stream, keep_operands);
-         static const bool use_pinned = [] {
+         static const bool request_pinned = [] {
              const char *value = std::getenv("IQTREE_CUDA_THETA_PINNED");
 -            return value && std::strcmp(value, "1") == 0;
 +            return !value || std::strcmp(value, "1") == 0;
          }();
          const auto coefficient_count = std::size_t(3) * terms;
          const auto bytes = std::size_t(patterns) * sizeof(double);
-@@ -1116,14 +1121,16 @@
+@@ -1381,14 +1386,16 @@
          auto &work = *spectral_workspace;
          work.reserve(patterns, terms);
          const auto stream = work.stream.value;

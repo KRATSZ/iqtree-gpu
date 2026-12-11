@@ -1,6 +1,6 @@
 --- a/native/iqtree/gpu_bridge.cpp
 +++ b/native/iqtree/gpu_bridge.cpp
-@@ -8,6 +8,7 @@
+@@ -10,6 +10,7 @@
  #include <cstdlib>
  #include <cstring>
  #include <limits>
@@ -8,15 +8,15 @@
  #include <memory>
  #include <new>
  #include <stdexcept>
-@@ -153,7 +154,6 @@
-     std::vector<double> lengths, frequencies, Q, rates, mixture;
+@@ -266,7 +267,6 @@
      std::vector<double> weights;
-     std::vector<const void *> pattern_states;
--    bool cacheable_partition = false;
-     std::vector<PML::StateType> checked_states;
+     std::vector<PML::StateType> pattern_contents;
      std::vector<std::uint64_t> checked_symbols;
+-    bool cacheable_partition = false;
      std::unordered_map<double, std::vector<double>> transitions;
-@@ -351,16 +351,15 @@
+     std::vector<double> root_matrix, first, second;
+ 
+@@ -458,16 +458,15 @@
      }
  };
  
@@ -37,7 +37,7 @@
      const double operations = plan.operations.size();
      const double patterns = aln.getNPattern();
      const double tips = aln.getNSeq();
-@@ -368,29 +367,42 @@
+@@ -475,29 +474,49 @@
      // cached edge sides, rates, matrices, derivatives and DNA tip-pair tables.
      const double pattern_values = tips + 4 + operations * states + categories * (2 * states + 1);
      const double matrix_values = categories * ((plan.lengths.size() + 2.0) * states * states + 80 * operations);
@@ -80,9 +80,16 @@
 +    // Divide the memory allowance among the search workers.
 +    constexpr std::size_t cache_budget = 512 * 1024 * 1024;
 +    const std::size_t budget = cache_budget / std::max(1, workers);
++    static thread_local double transient_estimate = 0;
 +    if (estimate <= 0 || estimate > budget) {
++        if (transient.alignment != aln || transient_estimate != estimate) {
++            transient = Context{};
++            transient_estimate = estimate;
++        }
 +        return transient;
 +    }
++    if (transient.handle)
++        transient = Context{};
 +    const auto bytes = static_cast<std::size_t>(estimate);
 +    auto entry = std::find_if(resident.begin(), resident.end(), [aln](const Entry &item) {
 +        return item.workspace.alignment == aln;
@@ -103,7 +110,7 @@
  }
  
  }  // namespace
-@@ -514,9 +526,9 @@
+@@ -662,9 +681,9 @@
              const char *value = std::getenv("IQTREE_CUDA_MODEL_RESIDENCY");
              return !value || std::strcmp(value, "0") != 0;
          }();

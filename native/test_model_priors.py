@@ -2,22 +2,25 @@
 """Check model prior updates in an existing GPU likelihood context."""
 
 import ctypes as ct
-from io import StringIO
 import os
-from pathlib import Path
 from types import SimpleNamespace
 import unittest
 
 import numpy as np
 
-from score import Likelihood, load_library, make_plan, marginal_derivatives, pointer
-from beagle_score import Phylo, gamma_rates, model, operations_for, transition_matrices
+from score import Likelihood, marginal_derivatives, pointer
+from test_score import get_test_library, three_tip_plan
+from beagle_score import gamma_rates, model, transition_matrices
 
 
 class ModelPriorsTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.lib = load_library(Path(os.environ["IQGPU_LIBRARY"]))
+        cls.lib = get_test_library()
+        if not hasattr(cls.lib, "iqgpu_set_model_priors"):
+            raise unittest.SkipTest("This CUDA library does not export iqgpu_set_model_priors")
+        if os.environ.get("IQGPU_HOST_MOCK") == "1" or not cls.lib.iqgpu_available():
+            raise unittest.SkipTest("CUDA kernel execution is unavailable")
 
     def test_model_priors_update_a_resident_alignment(self):
         setter = self.lib.iqgpu_set_model_priors
@@ -27,9 +30,8 @@ class ModelPriorsTest(unittest.TestCase):
                                      gtr_frequencies=[0.27, 0.23, 0.22, 0.28])
         _, frequencies, sqrt_pi, eigenvalues, eigenvectors = model(model_args)
         rates = gamma_rates(0.7, 4)
-        tree = Phylo.read(StringIO("(a:0.2,b:0.7,c:1.2);"), "newick")
-        operations, lengths, _ = operations_for(tree, ["a", "b", "c"])
-        plan, slots = make_plan(operations, 3)
+        lengths = [0.2, 0.7, 1.2, 0.0]
+        plan, slots = three_tip_plan()
         matrices = np.asarray(transition_matrices(lengths, rates, sqrt_pi, eigenvalues, eigenvectors))
         root_length = lengths[plan[-1].right_matrix]
         derivatives = marginal_derivatives(root_length, rates, sqrt_pi, eigenvalues, eigenvectors)

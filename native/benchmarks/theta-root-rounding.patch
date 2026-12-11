@@ -1,6 +1,6 @@
 --- a/native/cuda_likelihood.cu
 +++ b/native/cuda_likelihood.cu
-@@ -877,7 +877,7 @@
+@@ -1125,7 +1125,7 @@
  
  template<bool leaf>
  __global__ void theta_root_categories_kernel(const double *first, const double *second,
@@ -9,7 +9,7 @@
      const int pattern = blockIdx.x * blockDim.x + threadIdx.x;
      if (pattern >= patterns) {
          return;
-@@ -895,8 +895,12 @@
+@@ -1143,8 +1143,12 @@
              const double product = __dmul_rn(values[i], a[i * width]);
              products[i] = leaf ? product : __dmul_rn(product, b[i * width]);
          }
@@ -24,8 +24,12 @@
          values += 4;
          a += 4 * width;
          if (!leaf) {
-@@ -982,7 +986,7 @@
+@@ -1237,10 +1241,10 @@
+     }
  }
+ 
+-int iqgpu_theta_root_abi_version() { return 1; }
++int iqgpu_theta_root_abi_version() { return 2; }
  
  int iqgpu_theta_root_categories(const double *first, const double *second, const double *coefficients,
 -    const int *states, int state_count, int patterns, int width, int categories, double *output) {
@@ -33,7 +37,7 @@
      iqgpu::SpectralRootAttempt attempt(patterns, categories, 4, state_count);
      if (!attempt.allowed()) return -1;
      try {
-@@ -1012,11 +1016,11 @@
+@@ -1272,11 +1276,11 @@
          if (states) {
              work.states.upload_slice(0, patterns, states, stream);
              theta_root_categories_kernel<true><<<blocks, threads, 0, stream>>>(work.first.get(), nullptr,
@@ -49,9 +53,9 @@
          check(cudaMemcpyAsync(output, work.category_likelihoods.get(), results * sizeof(double),
 --- a/native/likelihood_api.h
 +++ b/native/likelihood_api.h
-@@ -37,7 +37,7 @@
-                            int terms, int fused, double *output);
- // DNA state dot products for each rate category, in IQ-TREE 3 SIMD order.
+@@ -42,7 +42,7 @@
+ // 1 = DNA, 2 = DNA with rounding, 3 = multi-state with rounding.
+ int iqgpu_theta_root_abi_version();
  int iqgpu_theta_root_categories(const double *first, const double *second, const double *coefficients,
 -    const int *states, int state_count, int patterns, int width, int categories, double *output);
 +    const int *states, int state_count, int patterns, int width, int categories, int fuse_leaf, double *output);

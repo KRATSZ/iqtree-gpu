@@ -1,11 +1,11 @@
 --- a/tree/phylokernelnew.h
 +++ b/tree/phylokernelnew.h
-@@ -3424,6 +3424,8 @@
+@@ -3550,6 +3550,8 @@
      if (!SITE_MODEL && nstates == 4 && ncat_mix == ncat && ncat <= 32
          && model->getNMixtures() == 1 && !model->isSiteSpecificModel()
          && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
 +        // Preserve the original score accumulation during candidate fitting.
 +        && (!params || !params->dating_mf)
-         && iqtreeCudaThetaScoreSelected()) {
-         gpu_dot_products.resize(nptn);
-         gpu_available = iqgpu_theta_likelihood(theta_all, val0, int(nptn), int(VectorClass::size()),
+         && iqtreeCudaWorkloadAllowed(this, true) && iqtreeCudaThetaScoreSelected()) {
+         if (nptn % VectorClass::size() == 0 && iqtreeCudaResize(gpu_dot_products, nptn)) {
+             gpu_available = iqgpu_theta_likelihood(theta_all, val0, int(nptn), int(VectorClass::size()),

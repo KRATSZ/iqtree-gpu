@@ -1,9 +1,11 @@
 --- a/native/iqtree/gpu_bridge.cpp
 +++ b/native/iqtree/gpu_bridge.cpp
-@@ -403,5 +403,5 @@
+@@ -617,7 +617,7 @@
+             return false;
          static const bool retain_alignment = [] {
              const char *value = std::getenv("IQTREE_CUDA_MODEL_RESIDENCY");
 -            return value && std::strcmp(value, "1") == 0;
 +            return !value || std::strcmp(value, "0") != 0;
          }();
          const auto current_epoch = alignment_epoch.load(std::memory_order_relaxed);
+         bool reusable = context.matches_alignment(aln, states, categories, current_epoch, retain_alignment)

@@ -1,6 +1,6 @@
 --- a/tree/phylokernelnew.h
 +++ b/tree/phylokernelnew.h
-@@ -2416,7 +2416,9 @@
+@@ -2420,7 +2420,9 @@
      }
  
  #ifdef IQTREE_CUDA_THETA
@@ -11,20 +11,20 @@
          && !isMixlen() && model->getNMixtures() == 1 && !model->isSiteSpecificModel()
          && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
          && num_threads == 1 && num_packets == 1 && theta_all && G_matrix
-@@ -2463,8 +2465,8 @@
+@@ -2467,8 +2469,8 @@
  #endif
  
  #ifdef IQTREE_CUDA_THETA
--    const bool use_cuda_packets = !SITE_MODEL && !SAFE_NUMERIC && nstates == 4 && ncat_mix == ncat
+-    bool use_cuda_packets = !SITE_MODEL && !SAFE_NUMERIC && nstates == 4 && ncat_mix == ncat
 -        && ncat <= 32 && !isMixlen() && model->getNMixtures() == 1 && !model->isSiteSpecificModel()
-+    const bool use_cuda_packets = !SITE_MODEL && !SAFE_NUMERIC && cuda_spectral_states
++    bool use_cuda_packets = !SITE_MODEL && !SAFE_NUMERIC && cuda_spectral_states
 +        && ncat_mix == ncat && block <= 128 && !isMixlen() && model->getNMixtures() == 1 && !model->isSiteSpecificModel()
          && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
          && num_packets > 1 && theta_all && G_matrix && gradient_vector && hessian_diagonal
          // Preserve IQ-TREE's SIMD packet reductions during candidate fitting.
 --- a/native/iqtree/gpu_bridge.cpp
 +++ b/native/iqtree/gpu_bridge.cpp
-@@ -476,6 +476,12 @@
+@@ -629,6 +629,12 @@
              return true;
          }
      }

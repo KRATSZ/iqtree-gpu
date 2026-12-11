@@ -1,6 +1,6 @@
 --- a/native/likelihood_api.h
 +++ b/native/likelihood_api.h
-@@ -25,6 +25,8 @@
+@@ -28,6 +28,8 @@
                     const std::uint64_t *tip_masks, const double *pattern_weights,
                     const double *frequencies, const double *category_weights);
  int iqgpu_set_plan(void *context, int slots, const IqGpuOperation *operations, int operation_count);
@@ -11,25 +11,27 @@
  int iqgpu_score(void *context, const double *first, const double *second,
 --- a/native/cuda_likelihood.cu
 +++ b/native/cuda_likelihood.cu
-@@ -706,6 +706,27 @@
+@@ -921,6 +921,29 @@
      }
  }
  
 +int iqgpu_set_model_priors(void *handle, const double *frequencies, const double *category_weights) {
++    if (!cuda_runtime_ready())
++        return -1;
 +    if (!handle || !frequencies || !category_weights) {
 +        last_error = "Likelihood priors are missing";
 +        return -1;
 +    }
 +    auto &context = *static_cast<Context *>(handle);
-+    // The cached left side already includes the stationary frequencies.
-+    context.sides_cached = false;
 +    try {
++        validate_weights(frequencies, context.states, true, "state frequencies");
++        validate_weights(category_weights, context.in.categories, true, "category weights");
++        PendingCopies copies(context.stream.value);
 +        context.frequencies.upload(frequencies, context.stream.value);
 +        context.cat_weights.upload(category_weights, context.stream.value);
-+        check(cudaStreamSynchronize(context.stream.value), "finish likelihood prior upload");
++        copies.finish("finish likelihood prior upload");
 +        return 0;
 +    } catch (const std::exception &error) {
-+        cudaStreamSynchronize(context.stream.value);
 +        context.has_matrices = false;
 +        last_error = error.what();
 +        return -1;
@@ -37,21 +39,24 @@
 +}
 +
  int iqgpu_set_matrices(void *handle, const double *matrices) {
-     if (!handle || !matrices) {
-         last_error = "Likelihood context or matrices missing";
+     if (!cuda_runtime_ready())
+         return -1;
 --- a/native/iqtree/gpu_bridge.cpp
 +++ b/native/iqtree/gpu_bridge.cpp
-@@ -32,6 +32,25 @@
-     return stats;
- }
+@@ -39,6 +39,25 @@
  
+ Statistics &statistics() {
+     static Statistics stats;
++    return stats;
++}
++
 +struct ResidencyStatistics {
 +    std::atomic<unsigned long> alignment_uploads{0};
 +    std::atomic<unsigned long> model_refreshes{0};
 +    std::atomic<unsigned long long> alignment_bytes{0};
 +
 +    ~ResidencyStatistics() {
-+        if (std::getenv("IQTREE_CUDA_TRACE")) {
++        if (cuda_option_enabled("IQTREE_CUDA_TRACE")) {
 +            std::fprintf(stderr,
 +                         "IQTREE_CUDA_MODEL_RESIDENCY alignment_uploads=%lu model_refreshes=%lu alignment_bytes=%llu\n",
 +                         alignment_uploads.load(), model_refreshes.load(), alignment_bytes.load());
@@ -61,22 +66,10 @@
 +
 +ResidencyStatistics &residency_statistics() {
 +    static ResidencyStatistics stats;
-+    return stats;
-+}
-+
- bool cudaRequested() {
-     static const bool requested = [] {
-         const char *value = std::getenv("IQTREE_LIKELIHOOD_BACKEND");
-@@ -130,6 +135,8 @@
-     std::vector<double> lengths, frequencies, Q, rates, mixture;
-     std::vector<double> weights;
-     std::vector<const void *> pattern_states;
-+    std::vector<PML::StateType> checked_states;
-+    std::vector<std::uint64_t> checked_symbols;
-     std::unordered_map<double, std::vector<double>> transitions;
-     std::vector<double> root_matrix, first, second;
+     return stats;
+ }
  
-@@ -139,21 +146,30 @@
+@@ -256,13 +275,12 @@
          }
      }
  
@@ -84,22 +77,17 @@
 -                      const std::vector<double> &gamma, const std::vector<double> &mix) const {
 +    bool matches_alignment(Alignment *aln, int new_states, int new_categories,
 +                           unsigned long current_epoch, bool retain_alignment) const {
-         if (!handle || alignment != aln || aln->data() != pattern_buffer
+         if (!handle || alignment != aln
              || aln->getNPattern() != std::size_t(patterns) || aln->getNSeq() != std::size_t(tips)
 -            || epoch != alignment_epoch.load(std::memory_order_relaxed)
--            || pi != frequencies || q != Q || gamma != rates || mix != mixture) {
+-            || !same_model_values(pi, frequencies) || !same_model_values(q, Q)
+-            || !same_model_values(gamma, rates) || !same_model_values(mix, mixture)) {
 +            || new_states != states || new_categories != categories
 +            || (!retain_alignment && epoch != current_epoch)) {
              return false;
          }
-+        const bool check_states = retain_alignment && epoch != current_epoch;
          for (int p = 0; p < patterns; ++p) {
-             const auto &pattern = aln->at(p);
--            if (pattern.frequency != weights[p] || pattern.data() != pattern_states[p]) {
-+            if (pattern.frequency != weights[p] || pattern.data() != pattern_states[p]
-+                || (check_states && (pattern.size() != std::size_t(tips)
-+                    || !std::equal(pattern.begin(), pattern.end(), checked_states.begin() + std::size_t(p) * tips)))) {
-                 return false;
+@@ -273,6 +291,13 @@
              }
          }
          return true;
@@ -108,37 +96,19 @@
 +    bool matches_model(const std::vector<double> &pi, const std::vector<double> &q,
 +                       const std::vector<double> &gamma, const std::vector<double> &mix,
 +                       unsigned long current_epoch) const {
-+        return epoch == current_epoch && pi == frequencies && q == Q && gamma == rates && mix == mixture;
++        return epoch == current_epoch && same_model_values(pi, frequencies) && same_model_values(q, Q)
++            && same_model_values(gamma, rates) && same_model_values(mix, mixture);
      }
  
      bool matches_plan(const BranchPlan &plan) const {
-@@ -198,13 +214,48 @@
-         lengths = plan.lengths;
+@@ -334,12 +359,28 @@
+         return state_masks;
      }
  
-+    std::vector<std::uint64_t> symbol_masks(Alignment *aln, ModelSubst *model) const {
-+        std::vector<double> tip_lh(states);
-+        std::vector<std::uint64_t> state_masks(std::size_t(aln->STATE_UNKNOWN) + 1);
-+        for (std::size_t state = 0; state < state_masks.size(); ++state) {
-+            model->computeTipLikelihood(static_cast<PML::StateType>(state), tip_lh.data());
-+            for (int entry = 0; entry < states; ++entry) {
-+                if (tip_lh[entry] == 1.0) {
-+                    state_masks[state] |= std::uint64_t{1} << entry;
-+                } else if (tip_lh[entry] != 0.0) {
-+                    throw std::invalid_argument("CUDA backend requires binary tip state masks");
-+                }
-+            }
-+        }
-+        return state_masks;
-+    }
-+
-+    bool refresh_model(Alignment *aln, ModelSubst *model, const BranchPlan &plan,
++    bool refresh_model(ModelSubst *model, const BranchPlan &plan,
 +                       const std::vector<double> &pi, const std::vector<double> &q,
 +                       const std::vector<double> &gamma, const std::vector<double> &mix,
 +                       unsigned long current_epoch) {
-+        if (symbol_masks(aln, model) != checked_symbols) {
-+            return false;
-+        }
 +        frequencies = pi;
 +        Q = q;
 +        rates = gamma;
@@ -154,49 +124,23 @@
      void prepare(Alignment *aln, ModelSubst *model, const BranchPlan &plan,
                   std::vector<double> pi, std::vector<double> q, std::vector<double> gamma,
 -                 std::vector<double> mix) {
-+                 std::vector<double> mix, bool retain_alignment, unsigned long current_epoch) {
++                 std::vector<double> mix, unsigned long current_epoch) {
          handle.reset();
          alignment = aln;
-         pattern_buffer = aln->data();
 -        epoch = alignment_epoch.load(std::memory_order_relaxed);
 +        epoch = current_epoch;
          patterns = aln->getNPattern();
          tips = aln->getNSeq();
          states = pi.size();
-@@ -221,25 +272,21 @@
-         weights.resize(patterns);
-         pattern_states.resize(patterns);
+@@ -358,6 +399,7 @@
          std::vector<std::uint64_t> masks(std::size_t(patterns) * tips);
--        std::vector<double> tip_lh(states);
--        std::vector<std::uint64_t> state_masks(std::size_t(aln->STATE_UNKNOWN) + 1);
--        for (std::size_t state = 0; state < state_masks.size(); ++state) {
--            model->computeTipLikelihood(static_cast<PML::StateType>(state), tip_lh.data());
--            for (int entry = 0; entry < states; ++entry) {
--                if (tip_lh[entry] == 1.0) {
--                    state_masks[state] |= std::uint64_t{1} << entry;
--                } else if (tip_lh[entry] != 0.0) {
--                    throw std::invalid_argument("CUDA backend requires binary tip state masks");
--                }
--            }
-+        const auto state_masks = symbol_masks(aln, model);
-+        if (retain_alignment) {
-+            checked_symbols = state_masks;
-+            checked_states.resize(std::size_t(patterns) * tips);
-         }
+         const auto state_masks = symbol_masks(aln, model);
+         checked_symbols = state_masks;
++
          for (int p = 0; p < patterns; ++p) {
              const auto &pattern = aln->at(p);
              if (pattern.size() != std::size_t(tips)) {
-                 throw std::invalid_argument("Unexpected pattern size in CUDA alignment");
-             }
-             weights[p] = pattern.frequency;
-             pattern_states[p] = pattern.data();
-+            if (retain_alignment) {
-+                std::copy(pattern.begin(), pattern.end(), checked_states.begin() + std::size_t(p) * tips);
-+            }
-             for (int tip = 0; tip < tips; ++tip) {
-                 const auto mask = state_masks.at(pattern[tip]);
-                 if (!mask) {
-@@ -257,6 +307,11 @@
+@@ -388,6 +430,11 @@
          first.resize(matrix_size);
          second.resize(matrix_size);
          handle = std::move(candidate);
@@ -208,11 +152,12 @@
      }
  
      IqGpuResult derivatives(ModelSubst *model, double length) {
-@@ -348,11 +403,19 @@
-             gamma[category] = rate->getRate(category);
-             mix[category] = rate->getProp(category);
+@@ -568,12 +615,21 @@
          }
+         if (!finite_values(q) || !finite_values(frequencies))
+             return false;
 -        if (!context.matches_data(aln, frequencies, q, gamma, mix)
+-            || context.checked_symbols != context.symbol_masks(aln, model)
 -            || context.operations.size() != plan.operations.size()
 -            || context.lengths.size() != plan.lengths.size()) {
 +        static const bool retain_alignment = [] {
@@ -222,13 +167,15 @@
 +        const auto current_epoch = alignment_epoch.load(std::memory_order_relaxed);
 +        bool reusable = context.matches_alignment(aln, states, categories, current_epoch, retain_alignment)
 +            && context.operations.size() == plan.operations.size() && context.lengths.size() == plan.lengths.size();
++        if (reusable && context.symbol_masks(aln, model) != context.checked_symbols)
++            reusable = false;
 +        if (reusable && !context.matches_model(frequencies, q, gamma, mix, current_epoch)) {
-+            reusable = retain_alignment && context.refresh_model(aln, model, plan, frequencies, q, gamma, mix, current_epoch);
++            reusable = retain_alignment && context.refresh_model(model, plan, frequencies, q, gamma, mix, current_epoch);
 +        }
 +        if (!reusable) {
              context.prepare(aln, model, plan, std::move(frequencies), std::move(q),
 -                            std::move(gamma), std::move(mix));
-+                            std::move(gamma), std::move(mix), retain_alignment, current_epoch);
++                            std::move(gamma), std::move(mix), current_epoch);
          } else if (!context.matches_plan(plan)) {
              context.replan(model, plan);
          }

@@ -25,8 +25,9 @@ std::string host_cpu_model() {
     return {};
 }
 
-std::string calibrated_workload(const Alignment &alignment, const Params &params, iqgpu::Workload &size) {
-    size = {alignment.getNSeq(), alignment.getNSite(), 1};
+std::string calibrated_workload(const Alignment &alignment, const Params &params, iqgpu::Workload &size, bool &all_distinct) {
+    size = {alignment.getNSeq(), alignment.getNPattern(), 1};
+    all_distinct = size[1] == alignment.getNSite();
     if (!alignment.isSuperAlignment())
         return params.model_name;
     if (params.partition_type != BRLEN_FIX)
@@ -34,13 +35,16 @@ std::string calibrated_workload(const Alignment &alignment, const Params &params
     const auto &partitions = static_cast<const SuperAlignment &>(alignment).partitions;
     size[1] = 0;
     size[2] = partitions.size();
-    if (partitions.empty())
+    if (partitions.empty() || !partitions.front())
         return {};
+    all_distinct = true;
     const auto &model = partitions.front()->model_name;
     for (const auto *part : partitions) {
-        if (part->model_name != model)
+        if (!part || part->model_name != model
+            || part->getNPattern() > std::numeric_limits<std::size_t>::max() - size[1])
             return {};
-        size[1] += part->getNSite();
+        size[1] += part->getNPattern();
+        all_distinct = all_distinct && part->getNPattern() == part->getNSite();
     }
     return model;
 }
@@ -48,17 +52,22 @@ std::string calibrated_workload(const Alignment &alignment, const Params &params
 }  // namespace
 
 bool iqtreeCudaAutoSelected() {
-    return auto_cuda.load(std::memory_order_relaxed);
+    return !iqgpu_runtime_failed() && auto_cuda.load(std::memory_order_relaxed);
 }
 
 void iqtreeCudaConfigureAuto(const Alignment *alignment) {
     static const char *backend = std::getenv("IQTREE_LIKELIHOOD_BACKEND");
     static const char *path = std::getenv("IQTREE_CUDA_AUTO_PROFILE");
-    if (!path || !*path || (backend && std::strcmp(backend, "auto") != 0) || !alignment)
+    if (!path || !*path || (backend && std::strcmp(backend, "auto") != 0) || !alignment
+        || iqgpu_runtime_failed()) {
+        auto_cuda.store(false, std::memory_order_relaxed);
         return;
+    }
     const auto &params = Params::getInstance();
-    if (params.partition_file && !alignment->isSuperAlignment())
+    if (params.partition_file && !alignment->isSuperAlignment()) {
+        auto_cuda.store(false, std::memory_order_relaxed);
         return;
+    }
 
     struct Calibration {
         iqgpu::CrossoverProfile profile;
@@ -73,27 +82,28 @@ void iqtreeCudaConfigureAuto(const Alignment *alignment) {
     static const auto cpu = host_cpu_model();
     const auto &profile = calibration.profile;
     iqgpu::Workload size{};
-    const auto model = calibrated_workload(*alignment, params, size);
+    bool all_distinct = false;
+    const auto model = calibrated_workload(*alignment, params, size, all_distinct);
     bool use_cuda = false;
     const char *reason = "outside calibration";
     if (!calibration.valid) {
         reason = "profile unavailable or invalid";
-    } else if (profile.threads == params.num_threads && profile.cpu == cpu
-        && params.numInitTrees == 2 && params.min_iterations == 2
-        && params.stop_condition == SC_FIXED_ITERATION && !params.gbo_replicates
-        && !params.user_file && params.num_runs == 1) {
+    } else if (!profile.distinct_patterns && !all_distinct) {
+        reason = "profile requires distinct pattern calibration";
+    } else if (profile.threads == params.num_threads && profile.cpu == cpu && !model.empty()) {
         const auto rule = profile.rules.find(model);
         if (rule != profile.rules.end()) {
             reason = "fitted CPU preference or input outside measured range";
-            if (rule->second.selects_cuda(size)) {
+            if (rule->second.selects_cuda(size)
+                && shouldUseCudaOffload(size[1], size[0], alignment->num_states, 1, false)) {
                 static const bool gpu_matches = iqgpu_matches_calibrated_device(profile.gpu.c_str());
-                use_cuda = gpu_matches;
+                use_cuda = gpu_matches && !iqgpu_runtime_failed();
                 reason = use_cuda ? "calibrated GPU preference" : "calibrated GPU unavailable";
             }
         }
     }
     auto_cuda.store(use_cuda, std::memory_order_relaxed);
-    if (std::getenv("IQTREE_CUDA_TRACE")) {
+    if (cuda_option_enabled("IQTREE_CUDA_TRACE")) {
         static std::mutex report_mutex;
         static iqgpu::Workload previous_size{};
         static std::string previous_model;
@@ -101,7 +111,7 @@ void iqtreeCudaConfigureAuto(const Alignment *alignment) {
         std::lock_guard<std::mutex> lock(report_mutex);
         if (size != previous_size || model != previous_model || reason != previous_reason) {
             std::fprintf(stderr,
-                "IQTREE_CUDA_AUTO backend=%s taxa=%zu sites=%zu partitions=%zu model=%s reason=%s\n",
+                "IQTREE_CUDA_AUTO backend=%s taxa=%zu patterns=%zu partitions=%zu model=%s reason=%s\n",
                 use_cuda ? "cuda" : "cpu", size[0], size[1], size[2], model.c_str(), reason);
             previous_size = size;
             previous_model = model;

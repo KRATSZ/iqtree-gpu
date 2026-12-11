@@ -8,7 +8,7 @@
  /*
   * phylokernelnew.h
   * Newly revised kernel based on vectorizing over alignment patterns
-@@ -2358,6 +2362,56 @@
+@@ -2358,6 +2362,55 @@
          }
      }
  
@@ -17,7 +17,7 @@
 +        && !isMixlen() && model->getNMixtures() == 1 && !model->isSiteSpecificModel()
 +        && ASC_type == ASC_NONE && nptn <= std::size_t(std::numeric_limits<int>::max())
 +        && num_threads == 1 && num_packets == 1 && theta_all
-+        && iqtreeCudaThetaSelected()) {
++        && iqtreeCudaWorkloadAllowed(this, true) && iqtreeCudaThetaSelected()) {
 +        if (!theta_computed) {
 +#ifdef KERNEL_FIX_STATES
 +            computeLikelihoodBufferSIMD<VectorClass, SAFE_NUMERIC, nstates, FMA, SITE_MODEL>(
@@ -31,32 +31,31 @@
 +        static thread_local std::vector<double> coefficients;
 +        static thread_local std::vector<double> gradients;
 +        static thread_local std::vector<double> second_fractions;
-+        coefficients.resize(3 * block);
-+        gradients.resize(nptn);
-+        second_fractions.resize(nptn);
-+        std::copy(val0, val0 + block, coefficients.begin());
-+        std::copy(val1, val1 + block, coefficients.begin() + block);
-+        std::copy(val2, val2 + block, coefficients.begin() + 2 * block);
-+        const int status = iqgpu_theta_fractions(theta_all, coefficients.data(), ptn_invar,
-+            int(nptn), int(VectorClass::size()), int(block), sse >= LK_AVX_FMA,
-+            gradients.data(), second_fractions.data());
-+        if (status == 0) {
-+            VectorClass first(0.0), second(0.0);
-+            for (size_t ptn = 0; ptn < nptn; ptn += VectorClass::size()) {
-+                const VectorClass weights = VectorClass().load_a(ptn_freq + ptn);
-+                const VectorClass gradient = VectorClass().load(gradients.data() + ptn);
-+                const VectorClass weighted_gradient = gradient * weights;
-+                const VectorClass weighted_second = VectorClass().load(second_fractions.data() + ptn) * weights;
-+                first += weighted_gradient;
-+                second += nmul_add(weighted_gradient, gradient, weighted_second);
-+            }
-+            const double gradient = horizontal_add(first);
-+            const double curvature = horizontal_add(second);
-+            if (std::isfinite(gradient) && std::isfinite(curvature)) {
-+                *df = gradient;
-+                *ddf = curvature;
-+                iqtreeCudaRecordTheta();
-+                return;
++        if (iqtreeCudaResize(coefficients, 3 * block) && iqtreeCudaResize(gradients, nptn) && iqtreeCudaResize(second_fractions, nptn)) {
++            std::copy(val0, val0 + block, coefficients.begin());
++            std::copy(val1, val1 + block, coefficients.begin() + block);
++            std::copy(val2, val2 + block, coefficients.begin() + 2 * block);
++            const int status = iqgpu_theta_fractions(theta_all, coefficients.data(), ptn_invar,
++                int(nptn), int(VectorClass::size()), int(block), sse >= LK_AVX_FMA,
++                gradients.data(), second_fractions.data());
++            if (status == 0) {
++                VectorClass first(0.0), second(0.0);
++                for (size_t ptn = 0; ptn < orig_nptn; ptn += VectorClass::size()) {
++                    const VectorClass weights = VectorClass().load_a(ptn_freq + ptn);
++                    const VectorClass gradient = VectorClass().load(gradients.data() + ptn);
++                    const VectorClass weighted_gradient = gradient * weights;
++                    const VectorClass weighted_second = VectorClass().load(second_fractions.data() + ptn) * weights;
++                    first += weighted_gradient;
++                    second += nmul_add(weighted_gradient, gradient, weighted_second);
++                }
++                const double gradient = horizontal_add(first);
++                const double curvature = horizontal_add(second);
++                if (std::isfinite(gradient) && std::isfinite(curvature)) {
++                    *df = gradient;
++                    *ddf = curvature;
++                    iqtreeCudaRecordTheta();
++                    return;
++                }
 +            }
 +        }
 +    }

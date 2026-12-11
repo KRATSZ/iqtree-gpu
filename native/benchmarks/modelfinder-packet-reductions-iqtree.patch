@@ -4,4 +4,4 @@
          && num_packets > 1 && theta_all && G_matrix && gradient_vector && hessian_diagonal
 +        // Preserve IQ-TREE's SIMD packet reductions during candidate fitting.
 +        && (!params || !params->dating_mf)
-         && branch_id >= 0 && branch_id < branchNum && iqtreeCudaThetaSelected(this);
+         && branch_id >= 0 && branch_id < branchNum && iqtreeCudaWorkloadAllowed(this, true) && iqtreeCudaThetaSelected(this);

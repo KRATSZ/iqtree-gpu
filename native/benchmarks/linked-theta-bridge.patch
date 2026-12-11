@@ -1,6 +1,6 @@
 --- a/native/iqtree/gpu_bridge.cpp
 +++ b/native/iqtree/gpu_bridge.cpp
-@@ -300,7 +300,26 @@
+@@ -466,9 +466,28 @@
      }
  }
  
@@ -21,6 +21,8 @@
 +}
 +
  bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result) {
+     if (!iqtreeCudaWorkloadAllowed(&tree))
+         return false;
 +    if (iqtreeCudaThetaSelected()) {
 +        return false;
 +    }
@@ -29,10 +31,13 @@
          return false;
 --- a/native/iqtree/gpu_bridge.h
 +++ b/native/iqtree/gpu_bridge.h
-@@ -9,3 +9,6 @@
+@@ -15,6 +15,9 @@
  bool iqtreeCudaSelected();
  void iqtreeCudaInvalidate();
  bool tryIqtreeCudaBranch(PhyloTree &tree, PhyloNeighbor *edge, PhyloNode *dad, IqGpuResult &result);
 +
 +bool iqtreeCudaThetaSelected();
 +void iqtreeCudaRecordTheta();
+ 
+ inline bool cuda_option_enabled(const char *name) {
+     const char *value = std::getenv(name);

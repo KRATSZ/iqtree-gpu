@@ -1,7 +1,7 @@
 namespace {
 struct MixtureExecutions {
     std::atomic<unsigned long> prune{0}, root{0}, derivatives{0}, buffered{0}, failures{0};
-    bool trace = std::getenv("IQTREE_CUDA_TRACE") != nullptr;
+    bool trace = cuda_option_enabled("IQTREE_CUDA_TRACE");
 
     ~MixtureExecutions() {
         if (trace) {
@@ -18,12 +18,12 @@ MixtureExecutions &mixture_executions() {
 }
 }  // namespace
 
-bool iqtreeCudaMixtureSelected() {
+bool iqtreeCudaMixtureSelected(PhyloTree *tree) {
     static const bool enabled = [] {
         const char *value = std::getenv("IQTREE_CUDA_MIXTURE");
-        return !value || std::strcmp(value, "0") != 0;
+        return !value || std::strcmp(value, "1") == 0;
     }();
-    return enabled && iqtreeCudaSelected();
+    return enabled && iqtreeCudaWorkloadAllowed(tree, true) && iqtreeCudaSelected();
 }
 
 void iqtreeCudaMixtureRecord(IqGpuMixtureStage stage, int status) {
