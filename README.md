@@ -2,6 +2,17 @@
 
 An experimental CUDA extension for [IQ-TREE](https://iqtree.github.io/). It evaluates likelihoods for maximum-likelihood phylogenetics, including finite profile mixtures, with both a host-managed GPU offload path and a device-resident FP64 path. The repository contains the CUDA source, patches and assembly tools.
 
+**[New users start here](docs/QUICKSTART.md)** for setup, containers, Slurm, multi-GPU fitting and full ML search. On a Linux GPU host with the build dependencies loaded, try the bundled protein example.
+
+```sh
+scripts/install_resident.sh
+export PATH="$HOME/.local/iqtree-gpu/bin:$PATH"
+iqtree-gpu fit -s tests/data/simion-2048.fa -t tests/data/guide.treefile
+iqtree-gpu nni -s tests/data/simion-2048.fa -t fit/run.treefile
+```
+
+The wrapper checks the GPU log and reports CPU fallback with a nonzero status.
+
 | Path | Upstream | Scope |
 | --- | --- | --- |
 | GPU offload | IQ-TREE 3.1.4 and 2.4.0 | Supported likelihood operations run on the GPU with a host-managed workspace. |

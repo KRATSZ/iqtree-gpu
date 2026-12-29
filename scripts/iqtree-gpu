@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# A deliberately small interface to the validated resident modes.
+set -euo pipefail
+export LC_ALL=C
+usage() {
+    cat <<'HELP'
+Usage: iqtree-gpu fit    -s ALIGNMENT -t GUIDE     [-o fit]    [options]
+       iqtree-gpu nni    -s ALIGNMENT -t START     [-o nni]    [options]
+       iqtree-gpu search -s ALIGNMENT [-t START]   [-o search] [options]
+       iqtree-gpu doctor [--dry-run]
+
+  -s, --alignment FILE    Unpartitioned protein alignment
+  -t, --tree FILE         Fixed guide for fit, starting tree for nni/search
+  -o, --out-dir DIR       Output prefix DIR/run (use a fresh prefix)
+  --model MODEL           LG+C60+G4 only
+  --gpus N                First N visible GPUs (default 1, maximum 4)
+  --shards 1|2|4          Default 1 per GPU, rounded up for 3 GPUs
+  --threads N             CPU threads (default GPU count, at least 2 if sharded)
+  --mem SIZE              IQ-TREE memory setting, e.g. 8G, 512M, 60% (default 76G)
+  --seed N                Nonnegative seed (default 4090)
+  --alpha VALUE           NNI only. Positive fitted Gamma shape
+  --fit-report FILE       NNI only. Read Gamma shape alpha from this .iqtree
+                          (default matching report beside the .treefile)
+  --trace                 Extra CUDA diagnostics or search phase timings
+  --dry-run               Validate inputs and print the command without running
+  -h, --help              Show this help
+  -- FLAGS                Pass through -v, -vv, --verbose, --keep-ident, -wsl
+                          or, for search only, -n N and --ninit N (positive)
+
+Search currently uses one GPU and one shard. Allocate GPUs first (Slurm -G N
+or CUDA_VISIBLE_DEVICES). Set IQTREE_GPU_BIN to override the sibling iqtree3.
+After IQ-TREE exits 0, the wrapper returns 3 for CPU fallback and 4 for
+missing outputs or unconfirmed GPU execution. Other IQ-TREE errors pass through.
+HELP
+}
+die() { printf 'iqtree-gpu: %s\n' "$*" >&2; exit 2; }
+require_file() {
+    [[ -f $1 && -r $1 && -s $1 ]] || die "$2 is missing, empty or unreadable: $1"
+}
+positive_int() {
+    [[ $1 =~ ^[1-9][0-9]{0,9}$ && $1 -le 2147483647 ]] || die "$2 needs a positive integer (up to 2147483647)."
+}
+
+mode=${1:-}
+case $mode in
+    -h|--help|help) usage; exit 0 ;;
+    fit|nni|search|doctor) shift ;;
+    *) usage >&2; exit 2 ;;
+esac
+script=$0
+if [[ -L $script ]]; then script=$(readlink -f "$script"); fi
+bin_dir=$(cd -- "$(dirname -- "$script")" && pwd -P)
+bin=${IQTREE_GPU_BIN:-$bin_dir/iqtree3}
+if [[ -z ${IQTREE_GPU_BIN:-} && ! -x $bin && -n ${HOME:-} ]]; then
+    bin=$HOME/.local/iqtree-gpu/bin/iqtree3
+fi
+
+# Do not inherit another run's mode, diagnostics or validation fault injection.
+unset IQTREE_RESIDENT_FIXED_FIT IQTREE_RESIDENT_SEARCH IQTREE_SEARCH_TRACE \
+      IQTREE_NNI_B1 IQTREE_NNI_ROUND IQTREE_NNI_ROUND_STEPS IQTREE_NNI_ROUND_SLOTS \
+      IQTREE_NNI_ROUND_FAULT IQTREE_NNI_ROUND_BOUNDARY IQTREE_CUDA_TRACE \
+      IQTREE_CUDA_AUTO_PROFILE IQTREE_CUDA_FORCE
+export IQTREE_LIKELIHOOD_BACKEND=cuda
+
+gpu_hint='Request GPUs with Slurm -G N or set CUDA_VISIBLE_DEVICES to the allocated IDs.'
+# CUDA renumbers a scheduler's ordered mask. Never expand or reorder it.
+select_gpus() {
+    local count=0 mask='' id listing i
+    if [[ -n ${CUDA_VISIBLE_DEVICES+x} ]]; then
+        mask=$CUDA_VISIBLE_DEVICES
+        if [[ -z $mask || $mask == -1 || $mask == *, || $mask == ,* || $mask == *,,* ]]; then
+            echo "CUDA_VISIBLE_DEVICES is empty, disabled or invalid. $gpu_hint" >&2
+            return 1
+        fi
+        local seen=,
+        local -a ids
+        IFS=, read -r -a ids <<< "$mask"
+        for id in "${ids[@]}"; do
+            if [[ ! $id =~ ^(0|[1-9][0-9]*|(GPU|MIG)-[[:alnum:]/-]+)$ || $seen == *",$id,"* ]]; then
+                echo "Invalid or repeated CUDA_VISIBLE_DEVICES entry '$id'. $gpu_hint" >&2
+                return 1
+            fi
+            seen+="$id,"
+        done
+        count=${#ids[@]}
+    elif ((dry)); then
+        count=$gpus
+    elif listing=$(nvidia-smi -L 2>/dev/null); then
+        count=$(awk '/^GPU [0-9]+:/ {n++} END {print n+0}' <<< "$listing")
+    else
+        echo "Cannot list GPUs with nvidia-smi -L. Check the NVIDIA driver and allocation. $gpu_hint" >&2
+        return 1
+    fi
+    if ((count < gpus)); then
+        echo "--gpus $gpus requested, only $count visible. $gpu_hint" >&2
+        return 1
+    fi
+    selected=
+    for ((i=0; i<gpus; i++)); do
+        if [[ -n $mask ]]; then id=${ids[i]}; else id=$i; fi
+        selected+="${selected:+,}$id"
+    done
+}
+
+doctor() {
+    local version dir failed=0
+    printf 'IQ-TREE binary: %s\n' "$bin"
+    if ((dry)); then
+        echo 'Would check IQ-TREE 3.1.4, nvidia-smi, GPU visibility, free VRAM, nvcc and Eigen.'
+        return
+    fi
+    if ! command -v "$bin" >/dev/null; then
+        echo "Missing iqtree3. Run scripts/install_resident.sh or set IQTREE_GPU_BIN." >&2
+        failed=1
+    elif version=$("$bin" --version 2>&1); then
+        printf '%s\n' "${version%%$'\n'*}"
+        if [[ ! $version =~ (^|[^0-9])3\.1\.4([^0-9]|$) ]]; then
+            echo 'Expected IQ-TREE 3.1.4. Check IQTREE_GPU_BIN.' >&2
+            failed=1
+        fi
+    else
+        echo "Cannot run $bin --version. Install the resident build or set IQTREE_GPU_BIN." >&2
+        printf '%s\n' "$version" >&2
+        failed=1
+    fi
+    if ! command -v nvidia-smi >/dev/null ||
+       ! nvidia-smi --query-gpu=index,name,memory.free,memory.total --format=csv; then
+        echo 'nvidia-smi missing or failed. Check the host driver or request GPU access in the container.' >&2
+        failed=1
+    elif ! select_gpus; then
+        failed=1
+    fi
+    printf 'CUDA_VISIBLE_DEVICES=%s\n' "${CUDA_VISIBLE_DEVICES-unset}"
+    echo 'Leave free VRAM for CUDA. --mem controls IQ-TREE host slots. Check run.gpu.log for actual devices.'
+    echo 'Build tools (optional at run time):'
+    if ! command -v nvcc >/dev/null || ! nvcc --version; then
+        echo 'nvcc missing or unavailable. Load CUDA Toolkit to build.'
+    fi
+    for dir in "${EIGEN3_INCLUDE_DIR:-}" "${CONDA_PREFIX:-}/include/eigen3" /usr/local/include/eigen3 /usr/include/eigen3; do
+        if [[ -f $dir/Eigen/Core ]]; then printf 'Eigen: %s\n' "$dir"; return "$failed"; fi
+    done
+    echo 'Eigen missing. Install libeigen3-dev or set EIGEN3_INCLUDE_DIR to build.'
+    return "$failed"
+}
+
+alignment='' tree='' out=$mode model=LG+C60+G4
+gpus=1 shards='' threads='' mem=76G seed=4090 alpha='' report='' trace=0 dry=0
+while (($#)); do
+    if [[ $mode == doctor && $1 != -h && $1 != --help && $1 != --dry-run ]]; then
+        die 'Usage: iqtree-gpu doctor [--dry-run]'
+    fi
+    case $1 in
+        -h|--help) usage; exit 0 ;;
+        --dry-run) dry=1 ;;
+        --trace) trace=1 ;;
+        --) shift; break ;;
+        -s|--alignment|-t|--tree|-o|--out-dir|--gpus|--shards|--threads|--mem|--seed|--model|--alpha|--fit-report)
+            [[ -n ${2:-} && $2 != -* ]] || die "$1 needs a value. See iqtree-gpu $mode --help."
+            case $1 in
+                -s|--alignment) alignment=$2 ;;
+                -t|--tree) tree=$2 ;;
+                -o|--out-dir) out=$2 ;;
+                --gpus) gpus=$2 ;;
+                --shards) shards=$2 ;;
+                --threads) threads=$2 ;;
+                --mem) mem=$2 ;;
+                --seed) seed=$2 ;;
+                --model) model=$2 ;;
+                --alpha) alpha=$2 ;;
+                --fit-report) report=$2 ;;
+            esac
+            shift ;;
+        *) die "Unknown option $1. See iqtree-gpu $mode --help." ;;
+    esac
+    shift
+done
+if [[ $mode == doctor ]]; then doctor; exit 0; fi
+[[ $model == LG+C60+G4 ]] || die 'Only --model LG+C60+G4 on a single unpartitioned protein alignment is supported.'
+[[ -n $alignment ]] || die 'Supply a protein alignment with -s FILE.'
+require_file "$alignment" Alignment
+[[ $mode == search || -n $tree ]] || die "Supply a $mode tree with -t FILE."
+if [[ -n $tree ]]; then require_file "$tree" Tree; fi
+[[ $gpus =~ ^[1-4]$ ]] || die '--gpus must be 1, 2, 3 or 4 on one node.'
+if [[ -z $shards ]]; then
+    shards=$gpus
+    if ((gpus == 3)); then shards=4; fi
+fi
+[[ $shards =~ ^[124]$ ]] || die '--shards must be 1, 2 or 4.'
+((shards >= gpus)) || die "Need at least one shard per GPU. Omit --shards to match --gpus $gpus."
+if [[ $mode == search && ( $gpus != 1 || $shards != 1 ) ]]; then
+    die 'Validated search requires --gpus 1 --shards 1. Use fit or nni for multi-GPU jobs.'
+fi
+if [[ -z $threads ]]; then
+    threads=$gpus
+    if ((shards > 1 && threads == 1)); then threads=2; fi
+fi
+positive_int "$threads" --threads
+((shards == 1 || threads >= 2)) || die 'One thread creates only one SIMD packet. Use --threads 2 or --shards 1.'
+if [[ $seed != 0 ]]; then positive_int "$seed" --seed; fi
+if [[ ! $mem =~ ^[0-9]+([.][0-9]+)?[MG%]$ ]] ||
+   ! awk -v m="$mem" 'BEGIN {exit !(m+0>0 && (m !~ /%$/ || m+0<=100))}'; then
+    die 'Invalid --mem. Use a positive value like 8G, 512M or 60% (maximum 100%).'
+fi
+
+if [[ $mode == nni ]]; then
+    [[ -z $report || -z $alpha ]] || die 'Use either --alpha or --fit-report.'
+    if [[ -z $alpha ]]; then
+        if [[ -z $report && $tree == *.treefile ]]; then report=${tree%.treefile}.iqtree; fi
+        [[ -n $report && -f $report && -r $report ]] ||
+            die "Cannot read fitted alpha from ${report:-this tree}. Supply --fit-report fit/run.iqtree or --alpha VALUE."
+        alpha=$(awk '/^[[:space:]]*Gamma shape alpha[[:space:]]*:/ {
+                sub(/^[^:]*:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); value=$0; count++
+            } END {if (count == 1) print value}' "$report")
+        [[ -n $alpha ]] ||
+            die "Expected exactly one 'Gamma shape alpha:' in $report. Supply the fit report or --alpha VALUE."
+    fi
+    if [[ ! $alpha =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$ ]] ||
+       ! awk -v a="$alpha" 'BEGIN {exit !(a+0>0 && a+0<1.7976931348623157e308)}'; then
+        die 'Invalid Gamma shape alpha. Supply a positive fitted number with --alpha or check --fit-report.'
+    fi
+elif [[ -n $alpha || -n $report ]]; then
+    die '--alpha and --fit-report apply only to nni.'
+fi
+
+prefix=$out/run
+args=(-s "$alignment")
+if [[ -n $tree ]]; then
+    if [[ $mode == search ]]; then args+=(-t "$tree"); else args+=(-te "$tree"); fi
+fi
+args+=(-st AA -m "$model" -T "$threads" -safe --mem "$mem" -seed "$seed" --prefix "$prefix")
+settings=(IQTREE_LIKELIHOOD_BACKEND=cuda "IQTREE_RESIDENT_SHARDS=$shards")
+if [[ $mode == search ]]; then
+    settings+=(IQTREE_RESIDENT_SEARCH=1)
+    if ((trace)); then settings+=(IQTREE_SEARCH_TRACE=1); fi
+else
+    settings+=(IQTREE_RESIDENT_FIXED_FIT=1)
+    if ((trace)); then settings+=(IQTREE_CUDA_TRACE=1); fi
+    args+=(-n 0)
+    if [[ $mode == fit ]]; then
+        args+=(-wsl)
+    else
+        settings+=(IQTREE_NNI_ROUND=gpu-local)
+        args+=(-a "$alpha" -blfix)
+    fi
+fi
+# Limit passthrough to options that cannot replace the inputs, model or mode.
+while (($#)); do
+    case $1 in
+        -v|-vv|--verbose|--keep-ident|-keep-ident|-wsl|--sitelh) args+=("$1") ;;
+        -n|--ninit|-ninit)
+            [[ $mode == search ]] || die "$1 applies only to search."
+            positive_int "${2:-}" "$1"
+            args+=("$1" "$2"); shift ;;
+        *) die "Unsupported IQ-TREE option '$1' after --. See iqtree-gpu $mode --help." ;;
+    esac
+    shift
+done
+if ((!dry)) && ! command -v "$bin" >/dev/null; then
+    die "Cannot find $bin. Run scripts/install_resident.sh or point IQTREE_GPU_BIN to the patched iqtree3."
+fi
+select_gpus || exit 2
+if ((gpus > 1)); then printf '%s\n' "$gpu_hint" >&2; fi
+settings+=("CUDA_VISIBLE_DEVICES=$selected")
+if ((dry)); then
+    printf 'env'
+    printf ' %s' "${settings[@]}"
+    printf ' %q' "$bin" "${args[@]}"
+    printf '\n'
+    exit 0
+fi
+
+mkdir -p -- "$out"
+log=$prefix.gpu.log
+for file in "$prefix".*; do
+    [[ ! -e $file && ! -L $file ]] || die "$file exists. Choose a fresh --out-dir to avoid stale results."
+done
+(set -C; : > "$log") || die "Cannot create $log. Use a fresh, writable --out-dir."
+printf 'Running %s on CUDA_VISIBLE_DEVICES=%s (%s shard(s), %s CPU thread(s))\n' "$mode" "$selected" "$shards" "$threads"
+set +e
+env "${settings[@]}" "$bin" "${args[@]}" 2>&1 | tee -a "$log"
+status=("${PIPESTATUS[@]}")
+set -e
+
+printf '\nOutput directory: %s\nGPU transcript: %s\n' "$out" "$log"
+required=(log iqtree treefile)
+if [[ $mode == fit ]]; then required+=(sitelh); fi
+for suffix in "${required[@]}"; do
+    if [[ -s $prefix.$suffix ]]; then printf '  %s\n' "$prefix.$suffix"; fi
+done
+fallback=0
+if grep -qF 'IQTREE_RESIDENT_FALLBACK' "$log"; then
+    echo 'WARNING: IQTREE_RESIDENT_FALLBACK. Switched to CPU. Affected work ran without GPU acceleration.' >&2
+    fallback=1
+fi
+if ((status[0] != 0)); then
+    printf 'IQ-TREE exited with status %s. See %s\n' "${status[0]}" "$log" >&2
+    exit "${status[0]}"
+fi
+if ((fallback)); then exit 3; fi
+incomplete() { printf 'iqtree-gpu: %s See %s\n' "$*" "$log" >&2; exit 4; }
+((status[1] == 0)) || incomplete 'Could not save the GPU transcript.'
+for suffix in "${required[@]}"; do
+    [[ -s $prefix.$suffix ]] || incomplete "Missing or empty result $prefix.$suffix."
+done
+grep -Eq "IQTREE_RESIDENT_PLAN .*devices=$gpus([[:space:]]|$)" "$log" ||
+    incomplete "No resident plan for $gpus GPU(s). Check the patched binary and GPU allocation."
+for ((i=0; i<shards; i++)); do
+    grep -Eq "IQTREE_RESIDENT_SHARD id=$i device=[0-9]+" "$log" ||
+        incomplete "Missing resident shard $i. Check the patched binary and --threads."
+done
+for ((i=0; i<gpus; i++)); do
+    grep -Eq "IQTREE_RESIDENT_SHARD id=[0-9]+ device=$i([[:space:]]|$)" "$log" ||
+        incomplete "No shard on device $i. Check --gpus and the allocation."
+done
+if [[ $mode == nni ]]; then
+    grep -q 'IQTREE_ROUND_END' "$log" || incomplete 'Missing NNI round completion.'
+elif [[ $mode == search && $trace == 1 ]]; then
+    grep -q 'IQTREE_SEARCH_PHASE' "$log" || incomplete 'Missing search trace.'
+fi
+printf 'Resident %s complete: %s GPU(s), %s shard(s).\n' "$mode" "$gpus" "$shards"
+if [[ $mode == fit ]]; then
+    printf 'Next: iqtree-gpu nni -s %q -t %q --gpus %s --shards %s --threads %s --mem %q --seed %s\n' \
+        "$alignment" "$prefix.treefile" "$gpus" "$shards" "$threads" "$mem" "$seed"
+fi
