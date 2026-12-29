@@ -180,6 +180,15 @@ The two short searches used `IQTREE_RESIDENT_SEARCH=1 IQTREE_SEARCH_TRACE=1` and
 
 Additional checks used smaller inputs. With an injected NNI shard failure, both the single- and dual-GPU runs recovered on the CPU and matched the CPU control tree byte for byte. Compute Sanitizer memcheck reported zero errors and zero leaked bytes for a four-shard C60 fixed-model evaluation on one GPU and a four-worker resident API test on two GPUs with reversed visibility. Only one- and two-GPU configurations were tested on hardware.
 
+### v0.3.0 hardened build and user tooling acceptance
+
+The final merged tree was reassembled from a fresh IQ-TREE 3.1.4 archive with patches `01`--`06` using `scripts/install_resident.sh --prepare-only` (`--fuzz=0`, 24/24 manifest entries OK), then compiled independently with CUDA 12.4 for `sm_80` on A800. Acceptance on the final binary:
+- `tests/cli_test.sh`: 30 CLI checks passed without a GPU.
+- `tests/smoke_test.sh --full --bin ...` on the bundled 2,048-site / 97-taxon fixture: `PASS: fit`, `PASS: nni`, `PASS: search`; exit code 0. Outputs: fit tree `a6e1af4a70455d6936bb0107877ca650725c8a4193cebe5dd514b18eda77c5d2`, fit site file `44424cf0f56db9b6d7b539b3aacb3052a0a985bbb25287aec543bf85fd75e889`, NNI tree `9bff210c311ad1b01d5b4736d25fc7e1dfe635e1e0e416cbc3b6d76dd43da820`.
+- `tests/resident_regression.sh --gpus 2 --also-t2 --nni-tree ... --search-smoke` on the same fixture: **9 PASS, 0 FAIL**. Fits (`shards/threads = 1/1, 2/2, 4/2, 4/4`) all reported `-100976.360` and wrote the same tree/site hashes above. NNI configurations (`1/1, 2/2, 4/2, 4/4`) all reported best `-100950.844` with tree `65719c9df76e251c71c6aa35cb0b160743decb185a8a8fd549ce346b67d0ad3e` and site file `1ff8e194ce5cdfea124513f1f0ec9ea775d0c4e650899de5a09932e4dfe03b0f`. Search smoke reported `-100966.953`, tree `f8939c9adbfa6c5c6323a339552c1f25c69c75904490e48e184a5d680f082b1c`.
+- `iqtree-gpu search` with no `-n` (the ordinary user command) passed the iteration check and produced `IQTREE_SEARCH_NNI_BEGIN call=1 iteration=0` followed by `call=2 iteration=1` in its trace; a 150-second wrapper timeout then stopped it, so convergence was not tested.
+- The hardening audit on the same final source additionally ran 8,192-site A800 checks: single-card fit `-397717.287` in 109.447 s, single-card NNI `-397512.853` in 84.361 s, dual-card four-shard fit `-397717.287` in 154.645 s; five output files matched the baseline SHA-256 values above. Hardware testing covered one and two GPUs only. The independent v0.2.0 audit and its resolution status are archived in [docs/VERIFICATION_REPORT.md](docs/VERIFICATION_REPORT.md).
+
 ## Standalone FP64 scorer
 
 Build with `cmake -S native -B build-native -DUSE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80`. Install Biopython, NumPy and SciPy, then use `python3 native/score.py --help` and pass the built `libiqgpu_likelihood.so` to `--library`. The standalone scorer uses a separate base-2 exponent for each partial when a transition or derivative matrix contains subnormal values. Run `python3 native/test_cuda_likelihood_boundaries.py build-native/libiqgpu_likelihood.so` on a CUDA device as a boundary regression.
