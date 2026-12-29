@@ -1,0 +1,13 @@
+Bootstrap: docker-daemon
+From: iqtree-gpu:local
+
+%runscript
+    exec /opt/iqtree-gpu/bin/iqtree-gpu "$@"
+
+%test
+    /opt/iqtree-gpu/bin/iqtree3 --version
+    /opt/iqtree-gpu/bin/iqtree-gpu --help
+
+%help
+    Build the local Docker image first with containers/build.sh.
+    Run with NVIDIA support, e.g. apptainer run --nv iqtree-gpu.sif doctor

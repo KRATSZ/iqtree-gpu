@@ -1,0 +1,10 @@
+**
+!LICENSE
+!patches/
+!patches/0[1-6]-*.patch
+!patches/resident-source.sha256
+!scripts/
+!scripts/install_resident.sh
+!scripts/iqtree-gpu
+!containers/
+!containers/Dockerfile
