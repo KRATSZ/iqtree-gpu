@@ -50,7 +50,9 @@ Notes:
 
 ## Quick start: resident fitting, NNI and full search
 
-All resident runs below use `LG+C60+G4`, safe scaling, one thread per GPU unless noted, and `--mem` to enable the memory-saving slot layout. `--mem 76G` worked on 80 GiB A800 cards; choose a value that leaves headroom for the host and card. Use `IQTREE_LIKELIHOOD_BACKEND=cuda` (or `auto`) to allow the GPU. An explicit `cpu` backend stays on the CPU.
+All resident runs below use `LG+C60+G4`, safe scaling, one thread per GPU unless noted, and `--mem` to enable the memory-saving slot layout. `--mem 76G` worked on 80 GiB A800 cards; choose a value that leaves headroom for the host and card. Use `IQTREE_LIKELIHOOD_BACKEND=cuda` (or `auto`) to allow the GPU. Use `cpu` for CPU controls. The backend name is case-sensitive. A build without CUDA rejects requests for resident fitting, resident search, GPU NNI rounds and the B1 probe.
+
+Resident fitting, search and GPU NNI require the reversible kernel. For `--kernel-nonrev -wsl`, unset the resident and NNI switches and use `IQTREE_LIKELIHOOD_BACKEND=cpu`. An explicit resident request with `--kernel-nonrev` stops before fitting.
 
 ### 1. First fixed-topology fit (one GPU)
 
@@ -94,7 +96,7 @@ export IQTREE_SEARCH_TRACE=1             # optional: emits IQTREE_SEARCH_* stder
     -T 1 -safe --mem 76G -seed 4090 --prefix search/run
 ```
 
-`IQTREE_RESIDENT_SEARCH=1` performs the ordinary IQ-TREE stochastic ML search while keeping the fixed-fit/refinement likelihood workspace resident. It requires an unpartitioned protein C60+G4 model with `-safe` and a positive iteration count (the default or an explicit `-n`). `-n 0`, `-pll`, `-tree_spr`, UFBoot/boot-stop options and tree mixtures are rejected for this mode. `IQTREE_SEARCH_TRACE=1` is optional and only allowed together with `IQTREE_RESIDENT_SEARCH=1`. It writes phase timing (`IQTREE_SEARCH_PHASE`), initial topology (`IQTREE_SEARCH_INITIAL`), iteration scores (`IQTREE_SEARCH_ITER`) and per-call NNI boundaries (`IQTREE_SEARCH_NNI_BEGIN/END`) to stderr. Call numbers continue after CPU fallback. A failure at the end of an NNI batch triggers CPU recomputation before the end score is reported.
+`IQTREE_RESIDENT_SEARCH=1` performs the ordinary IQ-TREE stochastic ML search while keeping the fixed-fit/refinement likelihood workspace resident. It requires an unpartitioned protein C60+G4 model with `-safe` and a positive iteration count. Omit `-n` for IQ-TREE's default search length, or use `-n 1 --ninit 1` for a short check. `-n 0`, `-pll`, `-tree_spr`, UFBoot/boot-stop options and tree mixtures are rejected for this mode. `IQTREE_SEARCH_TRACE=1` is optional and only allowed together with `IQTREE_RESIDENT_SEARCH=1`. It writes phase timing (`IQTREE_SEARCH_PHASE`), initial topology (`IQTREE_SEARCH_INITIAL`), iteration scores (`IQTREE_SEARCH_ITER`) and per-call NNI boundaries (`IQTREE_SEARCH_NNI_BEGIN/END`) to stderr. Call numbers continue after CPU fallback. A failure at the end of an NNI batch triggers CPU recomputation before the end score is reported.
 
 Validated examples: 8,192 Simion sites on an RTX 4090 and 32,768 Simion sites on an A800 (102 iterations, 8.26 h). A 100,000-site full search was not completed.
 
@@ -117,13 +119,14 @@ export IQTREE_RESIDENT_SHARDS=4
 Practical rules:
 - `IQTREE_RESIDENT_SHARDS` accepts `1`, `2` or `4`. At most one device per shard is used. With two GPUs, `2` gives one shard per card. With `4`, the split depends on padded strides. All four shards can also run on one GPU.
 - With `-T 1` there is only one packet, so use one shard. Otherwise the packet count is `2 * threads`. Try `-T 2` and `-T 4` for a new alignment and compare `IQTREE_RESIDENT_PLAN ... devices=2 max_device_stride=...`. A smaller `max_device_stride` indicates a more balanced plan. At 8,192 sites, `SHARDS=4 -T 2` gave `max_device_stride=4116` and `SHARDS=2 -T 2` gave 5140. The earlier `57a642b` test with `SHARDS=4 -T 4` gave 4608. Check the per-shard `IQTREE_RESIDENT_SHARD id=... device=... begin=... stride=...` lines to see the actual assignment.
-- Shard boundaries must coincide with IQ-TREE SIMD packet boundaries; a request that cannot be cut cleanly is rejected and the run falls back to CPU (look for `IQTREE_RESIDENT_FALLBACK`).
+- For a resident request, `-T AUTO` benchmarks CPU thread counts first. The GPU planner runs with the selected team. If it chooses one thread, a two- or four-shard run falls back to CPU. Set `-T 2` explicitly for four packets.
+- Shard boundaries must coincide with IQ-TREE SIMD packet boundaries. A request that cannot be cut cleanly falls back to CPU (look for `IQTREE_RESIDENT_FALLBACK`).
 - `IQTREE_RESIDENT_DEVICE_BUDGET_MIB` caps the planning budget on **each** used device. The smallest per-device slot limit wins. The planner budgets for worker buffers based on the largest packet assigned to each GPU (`max_device_packet_bytes` reports the largest such reserve across GPUs), plus separate headroom for model tables and CUDA allocation overhead. Free memory can change after planning.
-- If a driver, allocation, upload or kernel fails, the resident path records `IQTREE_RESIDENT_FALLBACK`, releases the device layout and continues on the CPU. NNI restores the last accepted topology and rescans on the CPU for a round. A scale count above 65,535 is a hard error because the host scale buffer uses 16-bit counts.
+- If a driver, allocation, upload or kernel fails, the resident path records `IQTREE_RESIDENT_FALLBACK`, releases the device layout and continues on the CPU. If the GPU fails during NNI, the CPU retries the interrupted step from the last accepted tree and branch lengths, preserving speed-NNI and tabu filters. A failure during local cache warm-up releases pinned slots before the retry. A scale count above 65,535 is a hard error because the host scale buffer uses 16-bit counts.
 
 ## Backend selection and tuning reference
 
-- `IQTREE_LIKELIHOOD_BACKEND=auto|cuda|cpu`: enables/forces CPU or guarded CUDA execution. The offload path requires at least 1,024 distinct site patterns and at least 4.0 patterns per taxon by default; tune with `IQTREE_CUDA_MIN_PATTERNS` and `IQTREE_CUDA_MIN_PATTERNS_PER_TAXON`, or bypass with `IQTREE_CUDA_FORCE=1` (only for benchmarks; tiny alignments such as TIGR00037 with 109 patterns are very slow under forced CUDA). `IQTREE_CUDA_TRACE=1` logs CUDA decisions and fallbacks.
+- `IQTREE_LIKELIHOOD_BACKEND` accepts only `auto`, `cuda` and `cpu`. The offload path requires at least 1,024 distinct site patterns and at least 4.0 patterns per taxon by default; tune with `IQTREE_CUDA_MIN_PATTERNS` and `IQTREE_CUDA_MIN_PATTERNS_PER_TAXON`, or bypass with `IQTREE_CUDA_FORCE=1` (only for benchmarks; tiny alignments such as TIGR00037 with 109 patterns are very slow under forced CUDA). `IQTREE_CUDA_TRACE=1` logs CUDA decisions and fallbacks.
 - `IQTREE_RESIDENT_FIXED_FIT=1`: resident first fitting on a single reversible C60+G4 tree with `-safe -n 0` and `--mem`.
 - `IQTREE_RESIDENT_SHARDS=1|2|4` splits real site patterns into canonical packet-aligned shards. Sharding and resident NNI require `--mem` and enough nonempty SIMD packets. The planner (`IQTREE_RESIDENT_PLAN`) reports `devices`, `max_device_stride` and `max_device_packet_bytes`.
 - `IQTREE_RESIDENT_SEARCH=1`: full ML search with the resident backend (see section 3); conflicts with `IQTREE_NNI_ROUND`, `IQTREE_NNI_B1` and `IQTREE_RESIDENT_FIXED_FIT`.
@@ -138,12 +141,13 @@ Practical rules:
 - Multi-GPU sharding preserves the ordered reduction: each shard writes lane partial sums on its owning device, the host combines shard lanes in canonical order, and then reduces across SIMD lanes. Cross-shard additions occur on the host instead of inside one FMA chain, so intermediate branch-length trials can differ from a single-GPU run in the last printed digits (about `1e-10` observed at 100,000 sites, affecting one of 191 reported branch lengths). Site log-likelihoods and final NNI trees matched the single-GPU result in the two-GPU validation described below; do not assume bitwise identity for every multi-GPU output without comparing the files.
 - The number of ordinary resident slots is chosen by the planner from free memory; `max_device_stride` may be larger than `ceil(stride / shards)` because cuts follow canonical SIMD packets rather than raw pattern counts. Check the `IQTREE_RESIDENT_SHARD` lines when tuning.
 - One resident layout is supported per process. Packet workers can run concurrently on disjoint ranges. Layout changes and release wait for active calls. Keep the OpenMP team stable because each thread retains its per-device buffers until release. The caller still owns the order of tree updates and trials.
+- When replacing an alignment on the same tree, call `setAlignment` outside an NNI round. With the same taxa and model alphabet, it rebuilds resident and host buffers for the new alignment. Changing taxa or the alphabet requires reinitializing the tree and model.
 - Full search was validated only on the C60+G4 protein path; resident UFBoot, partition models, non-reversible models and multi-node execution are future work.
 - For IQ-TREE 2.4.0 offload compatibility checks, compare corresponding branch lengths with an absolute tolerance of `1e-9`; printed branch lengths may differ in the final digits.
 
 ## Validation snapshot (CUDA 12.4 build, NVIDIA A800-SXM4-80GB)
 
-The rebuilt `sm_80` binary passed all ten runs below without resident fallback. The input was 8,192 Simion sites (97 taxa, `LG+C60+G4`, seed 4090, `-safe --mem 76G`). Times are single observations in seconds.
+The `ed5126f` robustness build for `sm_80` passed all ten runs below without resident fallback. The input was 8,192 Simion sites (97 taxa, `LG+C60+G4`, seed 4090, `-safe --mem 76G`). Times are single observations in seconds.
 
 | A800s | Shards | `-T` | Max device stride | First fit | Local NNI | Short search |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
